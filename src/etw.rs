@@ -1,0 +1,658 @@
+//! "SSD only" write counting with Event Tracing for Windows (ETW).
+//!
+//! A real-time trace session receives one Microsoft-Windows-Kernel-File
+//! event per write call, with the writing process and the file object. File
+//! names come from the same provider's Create / NameCreate events, so each
+//! write can be put on its volume; volumes are classified once by asking the
+//! storage stack whether they incur a seek penalty (hard disks do, SSDs
+//! don't). Process names come from Microsoft-Windows-Kernel-Process start
+//! events, so writers that have exited by the next tick are still named.
+//!
+//! Counted: writes to volumes without seek penalty, and writes whose file
+//! could not be identified (opened before the trace started), to be safe.
+//! Not counted: hard disks, network shares (\Device\Mup), pipes and other
+//! devices, and paging I/O (the cache flushing data already counted).
+//!
+//! Each cached write logs a fast-I/O event; when the fast path can't take it
+//! (often on slow disks) the same write is logged again on the IRP path, from
+//! the same thread with the same file, offset and size. That repeat is
+//! skipped, so every write counts once.
+//!
+//! Needs administrator rights, which the tray app always has.
+
+use anyhow::{bail, Result};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Diagnostics::Etw::*;
+use windows::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+
+const KERNEL_FILE: GUID = GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289);
+const KERNEL_PROCESS: GUID = GUID::from_u128(0x22FB2CD6_0E7B_422B_A0C7_2FAD1FD0E716);
+const FILE_KEYWORDS: u64 = 0x10 /* file names */ | 0x80 /* create */ | 0x200 /* write */;
+const PROCESS_KEYWORDS: u64 = 0x10; // process start/stop
+const EV_WRITE: u16 = 16;
+const EV_PROCESS_START: u16 = 1;
+const IRP_PAGING_IO: u64 = 0x2;
+/// Name prefix of our trace sessions: "SsdWriteMon (user name)".
+const SESSION_PREFIX: &str = "SsdWriteMon (";
+/// File-object and file-key maps are kept to about this size (two
+/// generations: entries in use move to the new one).
+const MAP_GENERATION: usize = 100_000;
+
+fn session_name() -> String {
+    format!("{SESSION_PREFIX}{})", std::env::var("USERNAME").unwrap_or_default())
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Data the consumer thread fills and `drain` reads.
+#[derive(Default)]
+struct Shared {
+    /// Bytes counted per process ID since the last drain.
+    bytes: HashMap<u32, u64>,
+    /// Process ID → executable name, from process start events.
+    names: HashMap<u32, String>,
+}
+
+/// Running trace session and its consumer thread. Dropping it stops both.
+pub struct WriteTrace {
+    handle: CONTROLTRACE_HANDLE,
+    name: Vec<u16>,
+    shared: Arc<Mutex<Shared>>,
+    /// Bytes of processes not yet named at the last drain.
+    carry: Mutex<HashMap<u32, u64>>,
+    consumer: Option<JoinHandle<()>>,
+}
+
+impl WriteTrace {
+    pub fn start() -> Result<Self> {
+        let name = wide(&session_name());
+        // A session left behind by a copy that was killed.
+        let _ = stop_session(&name);
+        let mut props = Props::new();
+        let mut handle = CONTROLTRACE_HANDLE::default();
+        // SAFETY: props is a correctly sized, initialized properties block.
+        let r = unsafe { StartTraceW(&mut handle, PCWSTR(name.as_ptr()), props.ptr()) };
+        if r.0 != 0 {
+            bail!("could not start the trace session ({})", windows::core::Error::from(r.to_hresult()).message());
+        }
+        let enable = |guid: &GUID, keywords: u64| {
+            // SAFETY: valid session handle and provider GUID.
+            let r = unsafe {
+                EnableTraceEx2(handle, guid, EVENT_CONTROL_CODE_ENABLE_PROVIDER.0, 5, keywords, 0, 0, None)
+            };
+            match r.0 {
+                0 => Ok(()),
+                5 => Err(anyhow::anyhow!("needs administrator rights")),
+                e => Err(anyhow::anyhow!("could not enable a trace provider (error {e})")),
+            }
+        };
+        let mut initial = Shared::default();
+        if let Ok(procs) = crate::monitor::list_processes() {
+            initial.names.extend(procs);
+        }
+        let shared = Arc::new(Mutex::new(initial));
+        let mut trace = Self { handle, name, shared: shared.clone(), carry: Mutex::default(), consumer: None };
+        enable(&KERNEL_PROCESS, PROCESS_KEYWORDS)?;
+        enable(&KERNEL_FILE, FILE_KEYWORDS)?;
+
+        let logger = trace.name.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        trace.consumer = Some(
+            std::thread::Builder::new()
+                .name("etw-consumer".into())
+                .spawn(move || consume(logger, shared, ready_tx))?,
+        );
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(trace),
+            Ok(Err(e)) => Err(e),
+            Err(_) => bail!("trace consumer stopped"),
+        }
+    }
+
+    /// Bytes counted per process name since the previous call.
+    ///
+    /// Events from different CPUs arrive in separate batches, so a write can
+    /// come before the start event that names its process. Bytes of a
+    /// process without a name yet wait one call; after that a process that
+    /// still has none is named by its ID.
+    pub fn drain(&self) -> HashMap<String, u64> {
+        let (bytes, mut names) = {
+            let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = std::mem::take(&mut sh.bytes);
+            let names: HashMap<u32, String> =
+                bytes.keys().filter_map(|p| Some((*p, sh.names.get(p)?.clone()))).collect();
+            (bytes, names)
+        };
+        let mut carry = self.carry.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::take(&mut *carry);
+        let mut out: HashMap<String, u64> = HashMap::new();
+        for (pid, n) in bytes {
+            match names.get(&pid) {
+                Some(name) => *out.entry(name.clone()).or_default() += n,
+                None => *carry.entry(pid).or_default() += n,
+            }
+        }
+        if !old.is_empty() {
+            let sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            for pid in old.keys() {
+                if let Some(n) = sh.names.get(pid) {
+                    names.insert(*pid, n.clone());
+                }
+            }
+        }
+        for (pid, n) in old {
+            let name = names.remove(&pid).unwrap_or_else(|| process_name(pid));
+            *out.entry(name).or_default() += n;
+        }
+        out
+    }
+}
+
+impl Drop for WriteTrace {
+    fn drop(&mut self) {
+        let mut props = Props::new();
+        // SAFETY: our own session handle; ProcessTrace then returns.
+        unsafe {
+            let _ = ControlTraceW(self.handle, PCWSTR(self.name.as_ptr()), props.ptr(), EVENT_TRACE_CONTROL_STOP);
+        }
+        if let Some(t) = self.consumer.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Stop this user's session (on exit, or one left by a killed copy).
+pub fn stop_own_session() {
+    let _ = stop_session(&wide(&session_name()));
+}
+
+/// Stop every user's session (uninstall). Returns how many were stopped.
+pub fn stop_all_sessions() -> usize {
+    const MAX: usize = 64;
+    let mut blocks: Vec<Props> = (0..MAX).map(|_| Props::new()).collect();
+    let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> = blocks.iter_mut().map(|p| p.ptr()).collect();
+    let mut count = 0u32;
+    // SAFETY: MAX initialized property blocks with room for the names.
+    let r = unsafe { QueryAllTracesW(&mut ptrs, &mut count) };
+    if r.0 != 0 {
+        return 0;
+    }
+    let names: Vec<String> = blocks.iter().take(count as usize).map(|p| p.logger_name()).collect();
+    names
+        .iter()
+        .filter(|n| n.starts_with(SESSION_PREFIX))
+        .filter(|n| stop_session(&wide(n)).is_ok())
+        .count()
+}
+
+fn stop_session(name: &[u16]) -> Result<()> {
+    let mut props = Props::new();
+    // SAFETY: stopping a session by name with a valid properties block.
+    let r = unsafe {
+        ControlTraceW(CONTROLTRACE_HANDLE::default(), PCWSTR(name.as_ptr()), props.ptr(), EVENT_TRACE_CONTROL_STOP)
+    };
+    if r.0 == 0 {
+        Ok(())
+    } else {
+        bail!("error {}", r.0)
+    }
+}
+
+/// EVENT_TRACE_PROPERTIES followed by room for the session name.
+struct Props(Vec<u64>);
+
+impl Props {
+    const NAME_BYTES: usize = 1024;
+
+    fn new() -> Self {
+        let total = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + Self::NAME_BYTES;
+        let mut v = vec![0u64; total.div_ceil(8)];
+        let p = v.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+        // SAFETY: v is large enough and suitably aligned for the struct.
+        unsafe {
+            (*p).Wnode.BufferSize = total as u32;
+            (*p).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            (*p).Wnode.ClientContext = 1; // QPC timestamps
+            (*p).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            (*p).BufferSize = 64; // KiB
+            (*p).MinimumBuffers = 8;
+            (*p).MaximumBuffers = 64;
+            (*p).FlushTimer = 1; // second
+            (*p).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+        }
+        Self(v)
+    }
+
+    fn ptr(&mut self) -> *mut EVENT_TRACE_PROPERTIES {
+        self.0.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES
+    }
+
+    fn logger_name(&self) -> String {
+        let p = self.0.as_ptr() as *const u8;
+        // SAFETY: the name, if any, lies inside the block and is terminated
+        // (the block was zeroed).
+        unsafe {
+            let off = (*(p as *const EVENT_TRACE_PROPERTIES)).LoggerNameOffset as usize;
+            if off == 0 || off >= self.0.len() * 8 {
+                return String::new();
+            }
+            read_wstr(p.add(off), self.0.len() * 8 - off)
+        }
+    }
+}
+
+/// Read a NUL-terminated UTF-16 string of at most `max` bytes.
+///
+/// SAFETY: `p .. p + max` must be readable.
+unsafe fn read_wstr(p: *const u8, max: usize) -> String {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i + 1 < max {
+        // SAFETY: inside the readable range, per the caller.
+        let c = unsafe { u16::from_le_bytes([*p.add(i), *p.add(i + 1)]) };
+        if c == 0 {
+            break;
+        }
+        v.push(c);
+        i += 2;
+    }
+    String::from_utf16_lossy(&v)
+}
+
+// ------------------------------------------------------------- consumer ---
+
+/// Where an event's fields are, learnt once per event kind from TDH.
+#[derive(Clone, Copy, Default)]
+struct Layout {
+    size: Option<usize>,
+    flags: Option<usize>,
+    offset: Option<usize>,
+    file_key: Option<usize>,
+    file_object: Option<usize>,
+    file_name: Option<usize>,
+    process_id: Option<usize>,
+    image_name: Option<usize>,
+}
+
+/// How to step over one field when its position depends on earlier
+/// variable-length fields.
+#[derive(Clone, Copy)]
+enum Step {
+    Fixed(usize),
+    /// SID: 8 bytes + 4 per sub-authority (count in byte 1).
+    Sid,
+    /// NUL-terminated UTF-16 string.
+    WStr,
+    /// NUL-terminated 8-bit string.
+    AStr,
+    Unknown,
+}
+
+/// Map with two generations, so that it stays bounded while entries still
+/// in use survive.
+struct Recent<V: Copy> {
+    new: HashMap<u64, V>,
+    old: HashMap<u64, V>,
+}
+
+impl<V: Copy> Recent<V> {
+    fn new() -> Self {
+        Self { new: HashMap::new(), old: HashMap::new() }
+    }
+    fn insert(&mut self, k: u64, v: V) {
+        if self.new.len() >= MAP_GENERATION {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.insert(k, v);
+    }
+    fn get(&mut self, k: u64) -> Option<V> {
+        if let Some(v) = self.new.get(&k) {
+            return Some(*v);
+        }
+        let v = self.old.remove(&k)?;
+        self.insert(k, v);
+        Some(v)
+    }
+}
+
+struct Consumer {
+    shared: Arc<Mutex<Shared>>,
+    layouts: HashMap<(bool, u16, u8), Layout>,
+    /// Field steps of process start events, to find ImageName.
+    walks: HashMap<(bool, u16, u8), Vec<(String, Step)>>,
+    /// Device ("\device\harddiskvolume3") → writes to it are counted.
+    devices: HashMap<String, bool>,
+    by_object: Recent<bool>,
+    by_key: Recent<bool>,
+    /// Thread → last fast-I/O write (file object, offset, size).
+    last_fast: HashMap<u32, (u64, u64, u64)>,
+}
+
+fn consume(logger: Vec<u16>, shared: Arc<Mutex<Shared>>, ready: std::sync::mpsc::Sender<Result<()>>) {
+    let mut c = Box::new(Consumer {
+        shared,
+        layouts: HashMap::new(),
+        walks: HashMap::new(),
+        devices: HashMap::new(),
+        by_object: Recent::new(),
+        by_key: Recent::new(),
+        last_fast: HashMap::new(),
+    });
+    let mut logger = logger;
+    let mut log = EVENT_TRACE_LOGFILEW {
+        LoggerName: PWSTR(logger.as_mut_ptr()),
+        Context: (&mut *c) as *mut Consumer as *mut _,
+        ..Default::default()
+    };
+    log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    log.Anonymous2.EventRecordCallback = Some(on_event);
+    // SAFETY: `log` and the consumer it points to outlive ProcessTrace,
+    // which returns once the session is stopped.
+    unsafe {
+        let h = OpenTraceW(&mut log);
+        if h.Value == u64::MAX {
+            let _ = ready.send(Err(anyhow::anyhow!("could not open the trace session")));
+            return;
+        }
+        let _ = ready.send(Ok(()));
+        let _ = ProcessTrace(&[h], None, None);
+        let _ = CloseTrace(h);
+    }
+    drop(c);
+}
+
+unsafe extern "system" fn on_event(ev: *mut EVENT_RECORD) {
+    // SAFETY: ETW passes a valid record; UserContext is the Consumer that
+    // `consume` keeps alive, used only from this (the consumer) thread.
+    let (ev, c) = unsafe { (&*ev, &mut *((*ev).UserContext as *mut Consumer)) };
+    c.event(ev);
+}
+
+impl Consumer {
+    fn event(&mut self, ev: &EVENT_RECORD) {
+        let h = &ev.EventHeader;
+        let file = h.ProviderId == KERNEL_FILE;
+        if !file && h.ProviderId != KERNEL_PROCESS {
+            return;
+        }
+        let key = (file, h.EventDescriptor.Id, h.EventDescriptor.Version);
+        let lay = match self.layouts.get(&key) {
+            Some(l) => *l,
+            None => {
+                let (l, walk) = learn_layout(ev);
+                self.layouts.insert(key, l);
+                self.walks.insert(key, walk);
+                l
+            }
+        };
+        let data = ev.UserData as *const u8;
+        let len = usize::from(ev.UserDataLength);
+        let ptr = if u32::from(h.Flags) & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 { 4 } else { 8 };
+        let rd = |o: Option<usize>, n: usize| -> Option<u64> {
+            let o = o?;
+            if o + n > len {
+                return None;
+            }
+            let mut b = [0u8; 8];
+            // SAFETY: o + n <= UserDataLength.
+            unsafe { std::ptr::copy_nonoverlapping(data.add(o), b.as_mut_ptr(), n) };
+            Some(u64::from_le_bytes(b))
+        };
+        let text = |o: Option<usize>| -> Option<String> {
+            let o = o.filter(|&o| o < len)?;
+            // SAFETY: reads stay inside UserData.
+            Some(unsafe { read_wstr(data.add(o), len - o) })
+        };
+
+        if !file {
+            if h.EventDescriptor.Id == EV_PROCESS_START {
+                let image_at = lay.image_name.or_else(|| self.walks.get(&key).and_then(|w| walk_to(w, "ImageName", data, len)));
+                if let (Some(pid), Some(image)) = (rd(lay.process_id, 4), text(image_at)) {
+                    let base = image.rsplit('\\').next().unwrap_or(&image).to_string();
+                    let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    sh.names.insert(pid as u32, base);
+                }
+            }
+            return;
+        }
+
+        if let Some(name) = text(lay.file_name) {
+            // Create / NameCreate: remember where this file lives.
+            let counted = self.counted(&name);
+            if let Some(k) = rd(lay.file_object, ptr) {
+                self.by_object.insert(k, counted);
+            }
+            if let Some(k) = rd(lay.file_key, ptr) {
+                self.by_key.insert(k, counted);
+            }
+            return;
+        }
+        if h.EventDescriptor.Id != EV_WRITE {
+            return;
+        }
+        let flags = rd(lay.flags, 4).unwrap_or(0);
+        if flags & IRP_PAGING_IO != 0 {
+            return;
+        }
+        let size = rd(lay.size, 4).unwrap_or(0);
+        let object = rd(lay.file_object, ptr).unwrap_or(0);
+        let this = (object, rd(lay.offset, 8).unwrap_or(0), size);
+        if flags == 0 {
+            self.last_fast.insert(h.ThreadId, this);
+        } else if self.last_fast.remove(&h.ThreadId) == Some(this) {
+            return; // the fast path's write again, on the IRP path
+        }
+        if size == 0 {
+            return;
+        }
+        let counted = self
+            .by_object
+            .get(object)
+            .or_else(|| rd(lay.file_key, ptr).and_then(|k| self.by_key.get(k)))
+            .unwrap_or(true); // file not identified: count, to be safe
+        if !counted {
+            return;
+        }
+        let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        *sh.bytes.entry(h.ProcessId).or_default() += size;
+    }
+
+    /// Are writes to the file `name` ("\Device\HarddiskVolume3\x\y")
+    /// counted, i.e. is it on an SSD?
+    fn counted(&mut self, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        // "\device\<name>" is the device; the rest is the path.
+        let device = match lower.match_indices('\\').nth(2) {
+            Some((i, _)) => &lower[..i],
+            None => lower.as_str(),
+        };
+        if let Some(&c) = self.devices.get(device) {
+            return c;
+        }
+        let c = if !device.starts_with("\\device\\") || device == "\\device\\mup" {
+            false // network shares and anything that isn't a device path
+        } else {
+            match seek_penalty(device) {
+                Some(penalty) => !penalty,
+                // Can't tell: count disk volumes, to be safe; skip pipes,
+                // sockets, CD drives and the like.
+                None => device.starts_with("\\device\\harddiskvolume"),
+            }
+        };
+        self.devices.insert(device.to_string(), c);
+        c
+    }
+}
+
+/// Does the storage under this device incur a seek penalty (hard disk)?
+fn seek_penalty(device: &str) -> Option<bool> {
+    let path = wide(&format!("\\\\?\\GLOBALROOT{device}"));
+    // SAFETY: opening a device for query only, closed below.
+    unsafe {
+        let h = CreateFileW(
+            PCWSTR(path.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let q = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            ..Default::default()
+        };
+        let mut d = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut n = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&q as *const _ as *const _),
+            std::mem::size_of_val(&q) as u32,
+            Some(&mut d as *mut _ as *mut _),
+            std::mem::size_of_val(&d) as u32,
+            Some(&mut n),
+            None,
+        );
+        let _ = CloseHandle(h);
+        ok.ok()?;
+        Some(d.IncursSeekPenalty != 0)
+    }
+}
+
+fn process_name(pid: u32) -> String {
+    // SAFETY: query of a process handle closed below.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 512];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n);
+            let _ = CloseHandle(h);
+            if ok.is_ok() {
+                let full = String::from_utf16_lossy(&buf[..n as usize]);
+                return full.rsplit('\\').next().unwrap_or(&full).to_string();
+            }
+        }
+    }
+    if pid == 4 { "System".into() } else { format!("process {pid}") }
+}
+
+/// Offset of field `name` in this event's data, stepping over the fields
+/// before it.
+fn walk_to(steps: &[(String, Step)], name: &str, data: *const u8, len: usize) -> Option<usize> {
+    let byte = |i: usize| -> Option<u8> {
+        // SAFETY: i < len, inside UserData.
+        (i < len).then(|| unsafe { *data.add(i) })
+    };
+    let mut off = 0usize;
+    for (n, step) in steps {
+        if n == name {
+            return (off < len).then_some(off);
+        }
+        off = match *step {
+            Step::Fixed(k) => off + k,
+            Step::Sid => off + 8 + 4 * usize::from(byte(off + 1)?),
+            Step::WStr => {
+                let mut i = off;
+                while byte(i)? != 0 || byte(i + 1)? != 0 {
+                    i += 2;
+                }
+                i + 2
+            }
+            Step::AStr => {
+                let mut i = off;
+                while byte(i)? != 0 {
+                    i += 1;
+                }
+                i + 1
+            }
+            Step::Unknown => return None,
+        };
+    }
+    None
+}
+
+/// Field offsets of an event, from its schema (TDH), plus how to step over
+/// each field (for fields after a variable-length one).
+fn learn_layout(ev: &EVENT_RECORD) -> (Layout, Vec<(String, Step)>) {
+    let mut lay = Layout::default();
+    let mut walk = Vec::new();
+    let mut size = 0u32;
+    // SAFETY: TDH fills a buffer of the size it asked for; all reads stay
+    // inside it.
+    unsafe {
+        let _ = TdhGetEventInformation(ev, None, None, &mut size);
+        if size == 0 {
+            return (lay, walk);
+        }
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let info = buf.as_mut_ptr() as *mut TRACE_EVENT_INFO;
+        if TdhGetEventInformation(ev, None, Some(info), &mut size) != 0 {
+            return (lay, walk);
+        }
+        let base = info as *const u8;
+        let ptr = if u32::from(ev.EventHeader.Flags) & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 { 4 } else { 8 };
+        let props = std::slice::from_raw_parts(
+            (*info).EventPropertyInfoArray.as_ptr(),
+            (*info).TopLevelPropertyCount as usize,
+        );
+        let mut off = Some(0usize);
+        for p in props {
+            let name = read_wstr(base.add(p.NameOffset as usize), size as usize - p.NameOffset as usize);
+            let in_type = p.Anonymous1.nonStructType.InType;
+            let fixed = match in_type {
+                3 | 4 => Some(1),
+                5 | 6 => Some(2),
+                7 | 8 | 11 | 13 | 20 => Some(4),
+                9 | 10 | 12 | 17 | 21 => Some(8),
+                15 => Some(16),
+                16 => Some(ptr),
+                _ => None,
+            };
+            let complex = p.Flags.0 & (PropertyStruct.0 | PropertyParamCount.0 | PropertyParamLength.0) != 0;
+            let step = match (fixed, in_type, complex) {
+                (_, _, true) => Step::Unknown,
+                (Some(n), _, _) => Step::Fixed(n),
+                (None, 1, _) => Step::WStr,
+                (None, 2, _) => Step::AStr,
+                (None, 19, _) => Step::Sid,
+                _ => Step::Unknown,
+            };
+            walk.push((name.clone(), step));
+            match name.as_str() {
+                "IOSize" | "IoSize" => lay.size = off,
+                "IOFlags" | "IoFlags" => lay.flags = off,
+                "ByteOffset" => lay.offset = off,
+                "FileKey" => lay.file_key = off,
+                "FileObject" => lay.file_object = off,
+                "FileName" if in_type == 1 => lay.file_name = off,
+                "ProcessID" => lay.process_id = off,
+                "ImageName" if in_type == 1 => lay.image_name = off,
+                _ => {}
+            }
+            off = match (off, fixed, complex) {
+                (Some(o), Some(n), false) => Some(o + n),
+                _ => None,
+            };
+        }
+    }
+    (lay, walk)
+}

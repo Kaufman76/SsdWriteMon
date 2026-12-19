@@ -1,0 +1,190 @@
+<!--
+  SSD Write Monitor installer (WiX Toolset v7). Build with installer\build.ps1.
+
+  - Installs ssd-writemon.exe for all users in Program Files.
+  - Start-menu shortcut carrying the app's AppUserModelID, so notifications
+    show as "SSD Write Monitor" (the app then skips its own per-user shortcut).
+  - Running copies are asked to quit before files are replaced or removed.
+  - A fresh install can turn on "Start with Windows" for the user
+    installing (checked by default).
+  - Uninstall removes every user's "Start with Windows" logon task; settings
+    and the alert log in %APPDATA%\SsdWriteMon are kept.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="SSD Write Monitor"
+           Manufacturer="SSD Write Monitor"
+           Version="$(Version)"
+           UpgradeCode="70406343-BF39-4898-B221-320B7F26BCFD"
+           Scope="perMachine"
+           Language="1033">
+    <SummaryInformation Description="SSD Write Monitor installer" />
+
+    <!-- Same-version upgrades too, so a rebuilt package replaces the
+         installed one instead of being installed side by side. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.exe" SourceFile="$(ExePath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="SSD Write Monitor" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="SSD Write Monitor">
+      <Component Id="MainExe" Directory="INSTALLFOLDER">
+        <File Id="MainExe" Source="$(ExePath)" Name="ssd-writemon.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="SSD Write Monitor"
+                    Description="Warns about excessive SSD writes"
+                    WorkingDirectory="INSTALLFOLDER">
+            <!-- Must match shortcut::APP_ID in the app. -->
+            <ShortcutProperty Key="System.AppUserModel.ID" Value="SsdWriteMon.Monitor" />
+          </Shortcut>
+        </File>
+      </Component>
+    </Feature>
+
+    <!-- Before the exe is replaced or removed, ask running copies (any user
+         session) to quit, through an event only SYSTEM and administrators
+         can set; ends copies that don't respond within 10 s. Restart
+         Manager can't be relied on: policy may turn it off. Runs a copy of
+         the new exe from the package, as the installed one may be older or
+         absent. In an upgrade the old version is removed first (before
+         InstallInitialize; Windows moves an in-use exe aside), and its own
+         package runs this same action before removing its files; this
+         package's run then closes anything still running before InstallFiles. -->
+    <Binary Id="Helper" SourceFile="$(ExePath)" />
+    <CustomAction Id="CloseRunningApp"
+                  BinaryRef="Helper"
+                  ExeCommand="--close-running"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- Uninstall (not upgrade): delete all users' logon tasks, and stop
+         any write trace sessions left by copies that were ended forcibly,
+         while the exe is still there. Runs as SYSTEM; failures don't block
+         the uninstall. -->
+    <CustomAction Id="RemoveLogonTasks"
+                  FileRef="MainExe"
+                  ExeCommand="--remove-all-tasks"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- Fresh install with "Start with Windows" ticked: create the elevated
+         logon task for the user installing (as the app does when it is
+         switched on in Settings). Not on upgrades, which keep the user's
+         choice, nor for SYSTEM (unattended deployment). Runs as SYSTEM;
+         failure only leaves the option off. -->
+    <Property Id="AUTOSTART" Value="1" Secure="yes" />
+    <CustomAction Id="CreateLogonTask"
+                  FileRef="MainExe"
+                  ExeCommand="--create-task-for [UserSID] &quot;[LogonUser]&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="CloseRunningApp" After="InstallInitialize" />
+      <Custom Action="CreateLogonTask" After="InstallFiles"
+              Condition='AUTOSTART = "1" AND NOT Installed AND NOT WIX_UPGRADE_DETECTED AND UserSID &lt;&gt; "S-1-5-18"' />
+      <Custom Action="RemoveLogonTasks" Before="RemoveFiles"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+
+    <!-- "Start SSD Write Monitor" check box on the last page of a new install
+         or upgrade. Started as the user: the app then elevates itself, via
+         its logon task (no prompt) or the UAC prompt. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start SSD Write Monitor"
+                 Before="CostFinalize" Sequence="ui" Condition="NOT Installed" />
+    <Property Id="WixShellExecTarget" Value="[#MainExe]" />
+    <CustomAction Id="LaunchApplication"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes" />
+
+    <!-- WixUI without the licence and folder pages:
+         Welcome → Options (fresh installs) → Ready → Progress → Finish,
+         plus Repair/Remove. The Welcome page is our own copy of WixUI's,
+         with a note on what the app counts. -->
+    <UI Id="AppUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Dialog Id="AppWelcomeDlg" Width="370" Height="270" Title="!(loc.WelcomeDlg_Title)">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="!(loc.WelcomeDlgBitmap)" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUIBack)" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="60" Transparent="yes" NoPrefix="yes" Text="!(loc.WelcomeDlgTitle)" />
+        <Control Id="Description" Type="Text" X="135" Y="80" Width="220" Height="40" Transparent="yes" NoPrefix="yes" Text="!(loc.WelcomeDlgDescription)" />
+        <Control Id="NoteTitle" Type="Text" X="135" Y="128" Width="220" Height="12" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}What it counts" />
+        <Control Id="Note" Type="Text" X="135" Y="142" Width="220" Height="84" Transparent="yes" NoPrefix="yes"
+                 Text="Writes to SSDs only: every write is traced as it happens, and writes to classic HDDs, USB drives and network drives are left out. This takes less CPU than reading every app's write counters." />
+      </Dialog>
+
+      <Dialog Id="OptionsDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="AppWelcomeDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.InstallDirDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Options" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose how [ProductName] starts." />
+        <Control Id="Autostart" Type="CheckBox" X="20" Y="60" Width="330" Height="18" Property="AUTOSTART" CheckBoxValue="1"
+                 Text="&amp;Start [ProductName] when I sign in to Windows" />
+        <Control Id="AutostartNote" Type="Text" X="37" Y="80" Width="313" Height="40" NoPrefix="yes"
+                 Text="It starts with administrator rights, which it needs to see the writes of all processes, without asking each time. You can change this later on the app's Settings tab." />
+      </Dialog>
+
+      <Publish Dialog="AppWelcomeDlg" Control="Next" Event="NewDialog" Value="OptionsDlg" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="AppWelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="AppWelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="OptionsDlg" Order="1" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="AppWelcomeDlg" Order="1" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="AppWelcomeDlg" Order="2" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <InstallUISequence>
+        <Show Dialog="AppWelcomeDlg" Before="ProgressDlg" Condition="NOT Installed OR PATCH" />
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Package>
+</Wix>
