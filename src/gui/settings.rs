@@ -256,6 +256,23 @@ pub fn sync_autostart(inner: &Inner, on: bool) {
     inner.settings.loading.set(false);
 }
 
+/// The Activity tab ignored `name`, or stopped ignoring it, while this page
+/// has unsaved changes: change only that entry of the list.
+pub fn sync_ignored(inner: &Inner, name: &str, on: bool) {
+    let list = inner.c.get().set.ignored;
+    let items = list_items(list);
+    if on {
+        if !items.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            add_item(list, name);
+        }
+    } else {
+        // From the end, so that the remaining indexes stay valid.
+        for (i, _) in items.iter().enumerate().rev().filter(|(_, n)| n.eq_ignore_ascii_case(name)) {
+            send(list, LB_DELETESTRING, i, 0);
+        }
+    }
+}
+
 fn mark_dirty(inner: &Inner) {
     if !inner.settings.loading.get() && !inner.settings.dirty.replace(true) {
         set_text(inner.c.get().set.status, "Unsaved changes");

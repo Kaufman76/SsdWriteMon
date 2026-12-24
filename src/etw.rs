@@ -22,6 +22,7 @@
 
 use anyhow::{bail, Result};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -35,7 +36,8 @@ use windows::Win32::System::Ioctl::{
     IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThread, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -46,14 +48,28 @@ const PROCESS_KEYWORDS: u64 = 0x10; // process start/stop
 const EV_WRITE: u16 = 16;
 const EV_PROCESS_START: u16 = 1;
 const IRP_PAGING_IO: u64 = 0x2;
-/// Name prefix of our trace sessions: "SsdWriteMon (user name)".
+/// Name prefix of our trace sessions: "SsdWriteMon (user name)" for the tray
+/// app, the same plus " watch" for `--watch`.
 const SESSION_PREFIX: &str = "SsdWriteMon (";
 /// File-object and file-key maps are kept to about this size (two
 /// generations: entries in use move to the new one).
 const MAP_GENERATION: usize = 100_000;
 
-fn session_name() -> String {
-    format!("{SESSION_PREFIX}{})", std::env::var("USERNAME").unwrap_or_default())
+/// Who a session belongs to. Starting a session stops an earlier one of the
+/// same name, so the tray app and `--watch` need different names to run side
+/// by side.
+#[derive(Clone, Copy)]
+pub enum Owner {
+    Tray,
+    Watch,
+}
+
+fn session_name(owner: Owner) -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    match owner {
+        Owner::Tray => format!("{SESSION_PREFIX}{user})"),
+        Owner::Watch => format!("{SESSION_PREFIX}{user}) watch"),
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -76,12 +92,14 @@ pub struct WriteTrace {
     shared: Arc<Mutex<Shared>>,
     /// Bytes of processes not yet named at the last drain.
     carry: Mutex<HashMap<u32, u64>>,
+    /// Set once events stop coming, because the session was stopped.
+    ended: Arc<AtomicBool>,
     consumer: Option<JoinHandle<()>>,
 }
 
 impl WriteTrace {
-    pub fn start() -> Result<Self> {
-        let name = wide(&session_name());
+    pub fn start(owner: Owner) -> Result<Self> {
+        let name = wide(&session_name(owner));
         // A session left behind by a copy that was killed.
         let _ = stop_session(&name);
         let mut props = Props::new();
@@ -107,7 +125,15 @@ impl WriteTrace {
             initial.names.extend(procs);
         }
         let shared = Arc::new(Mutex::new(initial));
-        let mut trace = Self { handle, name, shared: shared.clone(), carry: Mutex::default(), consumer: None };
+        let ended = Arc::new(AtomicBool::new(false));
+        let mut trace = Self {
+            handle,
+            name,
+            shared: shared.clone(),
+            carry: Mutex::default(),
+            ended: ended.clone(),
+            consumer: None,
+        };
         enable(&KERNEL_PROCESS, PROCESS_KEYWORDS)?;
         enable(&KERNEL_FILE, FILE_KEYWORDS)?;
 
@@ -116,12 +142,35 @@ impl WriteTrace {
         trace.consumer = Some(
             std::thread::Builder::new()
                 .name("etw-consumer".into())
-                .spawn(move || consume(logger, shared, ready_tx))?,
+                .spawn(move || consume(logger, shared, ended, ready_tx))?,
         );
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(trace),
             Ok(Err(e)) => Err(e),
             Err(_) => bail!("trace consumer stopped"),
+        }
+    }
+
+    /// False once the session has been stopped from outside (another tool, or
+    /// another copy using the same name): no more writes will be counted.
+    pub fn running(&self) -> bool {
+        !self.ended.load(Ordering::Relaxed)
+    }
+
+    /// Events and event buffers Windows has dropped since the session started,
+    /// because they came faster than they were read. Only good for telling
+    /// that something was missed. `None` if the session can't be queried.
+    pub fn lost(&self) -> Option<u64> {
+        let mut props = Props::new();
+        // SAFETY: our own session handle and a valid properties block, which
+        // the call fills in.
+        unsafe {
+            let r = ControlTraceW(self.handle, PCWSTR(self.name.as_ptr()), props.ptr(), EVENT_TRACE_CONTROL_QUERY);
+            if r.0 != 0 {
+                return None;
+            }
+            let p = &*props.ptr();
+            Some(u64::from(p.EventsLost) + u64::from(p.RealTimeBuffersLost))
         }
     }
 
@@ -166,10 +215,13 @@ impl WriteTrace {
 
 impl Drop for WriteTrace {
     fn drop(&mut self) {
-        let mut props = Props::new();
-        // SAFETY: our own session handle; ProcessTrace then returns.
-        unsafe {
-            let _ = ControlTraceW(self.handle, PCWSTR(self.name.as_ptr()), props.ptr(), EVENT_TRACE_CONTROL_STOP);
+        // If the session is gone already, its handle may belong to another one.
+        if self.running() {
+            let mut props = Props::new();
+            // SAFETY: our own session handle; ProcessTrace then returns.
+            unsafe {
+                let _ = ControlTraceW(self.handle, PCWSTR(self.name.as_ptr()), props.ptr(), EVENT_TRACE_CONTROL_STOP);
+            }
         }
         if let Some(t) = self.consumer.take() {
             let _ = t.join();
@@ -177,9 +229,10 @@ impl Drop for WriteTrace {
     }
 }
 
-/// Stop this user's session (on exit, or one left by a killed copy).
-pub fn stop_own_session() {
-    let _ = stop_session(&wide(&session_name()));
+/// Stop this user's session of that kind (on exit, when the `WriteTrace`
+/// isn't dropped).
+pub fn stop_own_session(owner: Owner) {
+    let _ = stop_session(&wide(&session_name(owner)));
 }
 
 /// Stop every user's session (uninstall). Returns how many were stopped.
@@ -231,8 +284,8 @@ impl Props {
             (*p).Wnode.ClientContext = 1; // QPC timestamps
             (*p).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
             (*p).BufferSize = 64; // KiB
-            (*p).MinimumBuffers = 8;
-            (*p).MaximumBuffers = 64;
+            (*p).MinimumBuffers = 16;
+            (*p).MaximumBuffers = 256; // 16 MiB, only used in bursts
             (*p).FlushTimer = 1; // second
             (*p).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
         }
@@ -344,7 +397,18 @@ struct Consumer {
     last_fast: HashMap<u32, (u64, u64, u64)>,
 }
 
-fn consume(logger: Vec<u16>, shared: Arc<Mutex<Shared>>, ready: std::sync::mpsc::Sender<Result<()>>) {
+fn consume(
+    logger: Vec<u16>,
+    shared: Arc<Mutex<Shared>>,
+    ended: Arc<AtomicBool>,
+    ready: std::sync::mpsc::Sender<Result<()>>,
+) {
+    // Events are dropped if they aren't read in time, so go ahead of ordinary
+    // threads when the CPU is busy. It needs very little CPU time.
+    // SAFETY: pseudo-handle of the current thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let mut c = Box::new(Consumer {
         shared,
         layouts: HashMap::new(),
@@ -372,6 +436,7 @@ fn consume(logger: Vec<u16>, shared: Arc<Mutex<Shared>>, ready: std::sync::mpsc:
         }
         let _ = ready.send(Ok(()));
         let _ = ProcessTrace(&[h], None, None);
+        ended.store(true, Ordering::Relaxed);
         let _ = CloseTrace(h);
     }
     drop(c);
@@ -655,4 +720,37 @@ fn learn_layout(ev: &EVENT_RECORD) -> (Layout, Vec<(String, Step)>) {
         }
     }
     (lay, walk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tray_and_watch_sessions_differ() {
+        let (tray, watch) = (session_name(Owner::Tray), session_name(Owner::Watch));
+        assert_ne!(tray, watch);
+        // Both must be found by stop_all_sessions (uninstall).
+        assert!(tray.starts_with(SESSION_PREFIX) && watch.starts_with(SESSION_PREFIX));
+    }
+
+    /// Needs an admin terminal: `cargo test -- --ignored`. Uses the `--watch`
+    /// session, so a running tray app is not disturbed.
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn notices_that_the_session_was_stopped() {
+        let trace = WriteTrace::start(Owner::Watch).unwrap();
+        assert!(trace.running());
+        assert!(trace.lost().is_some());
+        stop_own_session(Owner::Watch);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while trace.running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!trace.running());
+        drop(trace);
+        // And it can be started again.
+        assert!(WriteTrace::start(Owner::Watch).unwrap().running());
+    }
 }

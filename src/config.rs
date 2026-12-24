@@ -107,7 +107,13 @@ impl Config {
     /// Use `path` instead of `%APPDATA%\\SsdWriteMon\\config.toml`. Call once,
     /// before anything reads the config.
     pub fn set_path_override(path: PathBuf) {
-        let _ = PATH_OVERRIDE.set(path);
+        // Absolute, as an elevated copy starts in another folder.
+        let _ = PATH_OVERRIDE.set(std::path::absolute(&path).unwrap_or(path));
+    }
+
+    /// The file given with `--config`, if any.
+    pub fn path_override() -> Option<&'static PathBuf> {
+        PATH_OVERRIDE.get()
     }
 
     /// Folder holding the config file and the alert log.

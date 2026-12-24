@@ -68,6 +68,8 @@ pub struct Engine {
     /// Time of the previous tick (None before the first).
     last_tick: Option<Instant>,
     primed: bool,
+    /// Alerts are paused: report no breaches and start no cooldowns.
+    paused: bool,
 }
 
 impl Engine {
@@ -80,6 +82,7 @@ impl Engine {
             last_alert: HashMap::new(),
             last_tick: None,
             primed: false,
+            paused: false,
         }
     }
 
@@ -89,6 +92,12 @@ impl Engine {
 
     pub fn update_config(&mut self, config: Config) {
         self.config = config;
+    }
+
+    /// Pause or resume alerts. An app still over the limit on resuming is
+    /// reported right away, unless its last real alert is within the cooldown.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
     }
 
     /// Take one sample and evaluate thresholds.
@@ -228,7 +237,7 @@ impl Engine {
         // 5. Breaches, respecting the cooldown.
         let cooldown = Duration::from_secs(self.config.cooldown_secs());
         let mut breaches = Vec::new();
-        for app in apps.iter().filter(|a| a.exceeded) {
+        for app in apps.iter().filter(|a| a.exceeded && !self.paused) {
             let cooled_down = self
                 .last_alert
                 .get(&app.name)
@@ -348,6 +357,22 @@ mod tests {
         let r = e.process(t0 + Duration::from_secs(4), &[p(1, "a.exe", 200)]);
         assert_eq!(r.apps[0].current_bps, 0.0);
         assert_eq!(r.apps[0].volume_bytes, 200);
+    }
+
+    #[test]
+    fn pausing_does_not_start_the_cooldown() {
+        let mut e = Engine::new(cfg(1.0, 60));
+        let t0 = Instant::now();
+        e.process(t0, &[p(1, "a.exe", 0)]);
+        e.set_paused(true);
+        let r = e.process(t0 + Duration::from_secs(2), &[p(1, "a.exe", 5 * GIB)]);
+        assert!(r.breaches.is_empty());
+        assert!(r.apps[0].exceeded);
+        e.set_paused(false);
+        let r = e.process(t0 + Duration::from_secs(4), &[p(1, "a.exe", 5 * GIB)]);
+        assert_eq!(r.breaches.len(), 1);
+        let r = e.process(t0 + Duration::from_secs(6), &[p(1, "a.exe", 5 * GIB)]);
+        assert!(r.breaches.is_empty());
     }
 
     #[test]
