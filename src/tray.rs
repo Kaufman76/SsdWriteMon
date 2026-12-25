@@ -6,7 +6,7 @@
 //! pumps Win32 messages (for the tray icon and the window), handles menu
 //! clicks and passes each snapshot to the icon, tooltip and window.
 
-use crate::alerts::{self, human_bytes, window_text};
+use crate::alerts::{self, human_bytes, truncate, window_text};
 use crate::config::Config;
 use crate::etw::{Owner, WriteTrace};
 use crate::engine::Engine;
@@ -382,16 +382,6 @@ impl Ui {
             self.look = look;
             let _ = self.tray.set_icon(Some(make_icon(look)));
         }
-    }
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(max - 1).collect();
-        t.push('…');
-        t
     }
 }
 

@@ -4,6 +4,7 @@ use super::util::{self, scale, send};
 use super::Inner;
 use crate::config::Config;
 use std::cell::Cell;
+use std::time::SystemTime;
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -28,7 +29,9 @@ const COLUMNS: [(&str, i32, bool); 5] = [
 
 #[derive(Default)]
 pub struct State {
-    loaded_len: Cell<Option<u64>>,
+    /// Size and modification time of the log when it was last read. Size alone
+    /// isn't enough: the log is cut when it gets long.
+    loaded: Cell<Option<(u64, SystemTime)>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -124,11 +127,11 @@ fn parse(line: &str) -> Option<[String; 5]> {
 fn load(inner: &Inner, force: bool) {
     let list = inner.c.get().hist.list;
     let Ok(path) = Config::log_path() else { return };
-    let len = std::fs::metadata(&path).map(|m| m.len()).ok();
-    if !force && len == inner.history.loaded_len.get() {
+    let stamp = std::fs::metadata(&path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
+    if !force && stamp == inner.history.loaded.get() {
         return;
     }
-    inner.history.loaded_len.set(len);
+    inner.history.loaded.set(stamp);
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     send(list, LVM_DELETEALLITEMS, 0, 0);
     for (row, fields) in text.lines().rev().filter_map(parse).enumerate() {
@@ -155,7 +158,7 @@ pub fn reload(inner: &Inner) {
     if inner.visible() && inner.tab.get() == 1 {
         load(inner, false);
     } else {
-        inner.history.loaded_len.set(None);
+        inner.history.loaded.set(None);
     }
 }
 

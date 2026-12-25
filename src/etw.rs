@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -51,7 +51,7 @@ const IRP_PAGING_IO: u64 = 0x2;
 /// Name prefix of our trace sessions: "SsdWriteMon (user name)" for the tray
 /// app, the same plus " watch" for `--watch`.
 const SESSION_PREFIX: &str = "SsdWriteMon (";
-/// File-object and file-key maps are kept to about this size (two
+/// File-object, file-key and thread maps are kept to about this size (two
 /// generations: entries in use move to the new one).
 const MAP_GENERATION: usize = 100_000;
 
@@ -237,21 +237,36 @@ pub fn stop_own_session(owner: Owner) {
 
 /// Stop every user's session (uninstall). Returns how many were stopped.
 pub fn stop_all_sessions() -> usize {
-    const MAX: usize = 64;
-    let mut blocks: Vec<Props> = (0..MAX).map(|_| Props::new()).collect();
-    let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> = blocks.iter_mut().map(|p| p.ptr()).collect();
-    let mut count = 0u32;
-    // SAFETY: MAX initialized property blocks with room for the names.
-    let r = unsafe { QueryAllTracesW(&mut ptrs, &mut count) };
-    if r.0 != 0 {
-        return 0;
-    }
-    let names: Vec<String> = blocks.iter().take(count as usize).map(|p| p.logger_name()).collect();
-    names
+    // 64 is the default session limit of Windows.
+    all_session_names(64)
         .iter()
         .filter(|n| n.starts_with(SESSION_PREFIX))
         .filter(|n| stop_session(&wide(n)).is_ok())
         .count()
+}
+
+/// Names of all trace sessions on the system, ours and others'. Starts with
+/// room for `room` sessions and makes more as needed: the limit can be raised
+/// in the registry. Not more than needed from the start, as Windows versions
+/// with a fixed limit reject larger arrays.
+fn all_session_names(mut room: usize) -> Vec<String> {
+    const MAX: usize = 1024; // Windows allows 256
+    loop {
+        let mut blocks: Vec<Props> = (0..room).map(|_| Props::new()).collect();
+        let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> = blocks.iter_mut().map(|p| p.ptr()).collect();
+        let mut count = 0u32;
+        // SAFETY: `room` initialized property blocks with room for the names.
+        let r = unsafe { QueryAllTracesW(&mut ptrs, &mut count) };
+        if r == ERROR_MORE_DATA && room < MAX {
+            room = (room * 2).min(MAX);
+            continue;
+        }
+        // With ERROR_MORE_DATA the array is filled as far as it goes.
+        if r.0 != 0 && r != ERROR_MORE_DATA {
+            return Vec::new();
+        }
+        return blocks.iter().take(count as usize).map(|p| p.logger_name()).collect();
+    }
 }
 
 fn stop_session(name: &[u16]) -> Result<()> {
@@ -382,6 +397,11 @@ impl<V: Copy> Recent<V> {
         self.insert(k, v);
         Some(v)
     }
+    fn remove(&mut self, k: u64) -> Option<V> {
+        // Both, or an outdated value in `old` would come back.
+        let old = self.old.remove(&k);
+        self.new.remove(&k).or(old)
+    }
 }
 
 struct Consumer {
@@ -394,7 +414,7 @@ struct Consumer {
     by_object: Recent<bool>,
     by_key: Recent<bool>,
     /// Thread → last fast-I/O write (file object, offset, size).
-    last_fast: HashMap<u32, (u64, u64, u64)>,
+    last_fast: Recent<(u64, u64, u64)>,
 }
 
 fn consume(
@@ -416,7 +436,7 @@ fn consume(
         devices: HashMap::new(),
         by_object: Recent::new(),
         by_key: Recent::new(),
-        last_fast: HashMap::new(),
+        last_fast: Recent::new(),
     });
     let mut logger = logger;
     let mut log = EVENT_TRACE_LOGFILEW {
@@ -519,8 +539,8 @@ impl Consumer {
         let object = rd(lay.file_object, ptr).unwrap_or(0);
         let this = (object, rd(lay.offset, 8).unwrap_or(0), size);
         if flags == 0 {
-            self.last_fast.insert(h.ThreadId, this);
-        } else if self.last_fast.remove(&h.ThreadId) == Some(this) {
+            self.last_fast.insert(u64::from(h.ThreadId), this);
+        } else if self.last_fast.remove(u64::from(h.ThreadId)) == Some(this) {
             return; // the fast path's write again, on the IRP path
         }
         if size == 0 {
@@ -733,6 +753,33 @@ mod tests {
         assert_ne!(tray, watch);
         // Both must be found by stop_all_sessions (uninstall).
         assert!(tray.starts_with(SESSION_PREFIX) && watch.starts_with(SESSION_PREFIX));
+    }
+
+    #[test]
+    fn session_query_makes_room() {
+        // Windows itself always runs several sessions, so 1 is too few.
+        assert!(all_session_names(1).len() > 1);
+    }
+
+    #[test]
+    fn recent_stays_bounded() {
+        let mut r = Recent::new();
+        for k in 0..3 * MAP_GENERATION as u64 {
+            r.insert(k, k);
+        }
+        assert!(r.new.len() + r.old.len() <= 2 * MAP_GENERATION);
+        let last = 3 * MAP_GENERATION as u64 - 1;
+        assert_eq!(r.remove(last), Some(last));
+        assert_eq!(r.remove(last), None);
+    }
+
+    #[test]
+    fn recent_removes_outdated_values_too() {
+        let mut r = Recent::new();
+        r.old.insert(1, 10);
+        r.insert(1, 20);
+        assert_eq!(r.remove(1), Some(20));
+        assert_eq!(r.remove(1), None);
     }
 
     /// Needs an admin terminal: `cargo test -- --ignored`. Uses the `--watch`

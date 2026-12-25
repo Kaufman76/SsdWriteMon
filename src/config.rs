@@ -33,7 +33,7 @@ const HEADER: &str = "\
 
 ";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub alert: AlertConfig,
@@ -73,16 +73,6 @@ pub enum Sender {
 pub struct MonitorConfig {
     /// How often the totals are updated, in seconds.
     pub sample_seconds: u64,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            alert: AlertConfig::default(),
-            monitor: MonitorConfig::default(),
-            whitelist: Vec::new(),
-        }
-    }
 }
 
 impl Default for AlertConfig {
@@ -144,7 +134,7 @@ impl Config {
         Ok(Self::dir()?.join("config.toml"))
     }
 
-    /// Append-only log of every alert raised.
+    /// Log of the alerts raised; the oldest are dropped when it gets long.
     pub fn log_path() -> Result<PathBuf> {
         Ok(Self::dir()?.join("alerts.log"))
     }

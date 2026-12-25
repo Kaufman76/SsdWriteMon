@@ -38,7 +38,7 @@ take about 2 %), the write counters 0.8 % (5–15 ms per reading, as they open
 every process). Neither slowed down the writing program measurably.
 
 When an application goes over the limit you get a Windows notification and a
-line in `alerts.log`.
+line in `alerts.log` (the oldest lines are dropped once it passes 512 KiB).
 
 Windows only shows notifications from apps it knows, so on start the app
 creates a Start-menu shortcut, *SSD Write Monitor*, that declares its

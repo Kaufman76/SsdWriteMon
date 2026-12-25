@@ -127,7 +127,7 @@ fn counters(stop: &str, out: &str) {
         .iter()
         .map(|(pid, (name, w0))| (last[pid] - w0, name.as_str()))
         .collect();
-    top.sort_by(|a, b| b.0.cmp(&a.0));
+    top.sort_by_key(|t| std::cmp::Reverse(t.0));
     let mut f = std::fs::File::create(out).unwrap();
     let secs = t0.elapsed().as_secs_f64();
     let cpu = own_cpu_ms() - cpu0;
@@ -344,11 +344,11 @@ unsafe extern "system" fn on_event(ev: *mut EVENT_RECORD) {
         STATE.with(|st| {
             let mut st = st.borrow_mut();
             *st.proc_events.entry(id).or_default() += 1;
-            if !st.proc_layouts.contains_key(&id) {
+            st.proc_layouts.entry(id).or_insert_with(|| {
                 let l = learn_layout(ev);
                 let first = l.fields.iter().map(|(n, o, sz)| format!("{n}@{o}/{sz}")).collect::<Vec<_>>().join(" ");
-                st.proc_layouts.insert(id, format!("{} [{}] len={}", l.name, first, ev.UserDataLength));
-            }
+                format!("{} [{}] len={}", l.name, first, ev.UserDataLength)
+            });
         });
         return;
     }
@@ -359,11 +359,7 @@ unsafe extern "system" fn on_event(ev: *mut EVENT_RECORD) {
     STATE.with(|st| {
         let mut st = st.borrow_mut();
         *st.events.entry(id).or_default() += 1;
-        if !st.layouts.contains_key(&id) {
-            let l = learn_layout(ev);
-            st.layouts.insert(id, l);
-        }
-        let lay = st.layouts[&id].clone();
+        let lay = st.layouts.entry(id).or_insert_with(|| learn_layout(ev)).clone();
         let data = ev.UserData as *const u8;
         let len = usize::from(ev.UserDataLength);
         let rd = |o: Option<usize>, n: usize| -> Option<u64> {
@@ -409,10 +405,7 @@ unsafe extern "system" fn on_event(ev: *mut EVENT_RECORD) {
                     .or_else(|| rd(lay.file_object, ptr).and_then(|k| st.by_object.get(&k).copied()))
                     .unwrap_or(UNKNOWN);
                 st.writes.entry(pid).or_default()[b] += size;
-                if !st.names.contains_key(&pid) {
-                    let n = proc_name(pid);
-                    st.names.insert(pid, n);
-                }
+                st.names.entry(pid).or_insert_with(|| proc_name(pid));
             }
         }
         st.callback_ns += t.elapsed().as_nanos();
@@ -541,7 +534,7 @@ fn etw(stop: &str, out: &str) {
     }
     writeln!(f, "total paging-io  {:>10.1} MiB (not counted)", st.paging.values().sum::<u64>() as f64 / 1048576.0).unwrap();
     let mut top: Vec<_> = st.writes.iter().map(|(p, w)| (w.iter().sum::<u64>(), *p, *w)).collect();
-    top.sort_by(|a, b| b.0.cmp(&a.0));
+    top.sort_by_key(|t| std::cmp::Reverse(t.0));
     for (_, pid, w) in top.iter().take(8) {
         let name = st.names.get(pid).cloned().unwrap_or_default();
         let parts: Vec<String> = (0..5)
