@@ -48,6 +48,8 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetri
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: PCWSTR = w!("SsdWriteMon.Main");
+/// Window title, with the version so that users can tell what they run.
+const TITLE: &str = concat!("SSD Write Monitor ", env!("CARGO_PKG_VERSION"));
 /// Plain white panel covering the tab's page area, under the page controls,
 /// so labels and check boxes sit on one uniform background.
 const BACKDROP_CLASS: PCWSTR = w!("SsdWriteMon.Backdrop");
@@ -246,7 +248,7 @@ impl Gui {
             let hwnd = CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 CLASS,
-                w!("SSD Write Monitor"),
+                &HSTRING::from(TITLE),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,

@@ -66,7 +66,8 @@ Notes:
 ## Window
 
 Click the tray icon (or start the app from the Start menu) to open the
-window. Closing it only hides it; the monitor keeps running in the tray.
+window. Closing it only hides it; the monitor keeps running in the tray. The
+title bar shows the version you are running.
 
 - **Activity**: the total write rate of all processes over the last few
   minutes, and a table of every application that wrote inside the
