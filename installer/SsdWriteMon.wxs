@@ -144,7 +144,7 @@
         <Control Id="Description" Type="Text" X="135" Y="80" Width="220" Height="40" Transparent="yes" NoPrefix="yes" Text="!(loc.WelcomeDlgDescription)" />
         <Control Id="NoteTitle" Type="Text" X="135" Y="128" Width="220" Height="12" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}What it counts" />
         <Control Id="Note" Type="Text" X="135" Y="142" Width="220" Height="84" Transparent="yes" NoPrefix="yes"
-                 Text="Writes to SSDs only: every write is traced as it happens, and writes to classic HDDs, USB drives and network drives are left out. This takes less CPU than reading every app's write counters." />
+                 Text="Writes to SSDs: every write is traced as it happens. Writes to hard disks (USB ones too) and network drives are left out. Drives whose type Windows can't tell, such as some USB sticks, are counted. This takes less CPU than reading every app's write counters." />
       </Dialog>
 
       <Dialog Id="OptionsDlg" Width="370" Height="270" Title="[ProductName] Setup">

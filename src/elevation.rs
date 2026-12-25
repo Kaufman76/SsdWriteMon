@@ -200,6 +200,14 @@ pub fn run_elevated_and_wait(args: &str) -> Result<()> {
     shell_runas(args, true)
 }
 
+/// Quote a path for a command line. Paths can't contain quotes, but a
+/// trailing backslash would escape the closing one.
+pub fn quote_path(path: &Path) -> String {
+    let p = path.to_string_lossy();
+    let slashes = p.len() - p.trim_end_matches('\\').len();
+    format!("\"{p}{}\"", "\\".repeat(slashes))
+}
+
 fn shell_runas(args: &str, wait: bool) -> Result<()> {
     let exe = std::env::current_exe().context("locating own executable")?;
     let exe = HSTRING::from(exe.as_os_str());
@@ -300,4 +308,15 @@ fn task_xml(exe: &Path, user: &str, sddl: Option<&str>) -> String {
 </Task>
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_paths() {
+        assert_eq!(quote_path(Path::new(r"C:\My Files\a.toml")), r#""C:\My Files\a.toml""#);
+        assert_eq!(quote_path(Path::new(r"C:\x\")), r#""C:\x\\""#);
+    }
 }

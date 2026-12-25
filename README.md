@@ -3,6 +3,8 @@
 A small Windows 11 tray app that warns you when an application writes too much
 to disk — by default, more than **50 GiB within 60 minutes**.
 
+Made by Claude Opus 5.5/5.6 :-)
+
 <img width="926" height="613" alt="image" src="https://github.com/user-attachments/assets/b7f9e24e-5b71-4e45-ac04-8c938cf49f56" />
 
 ## How it works
@@ -11,15 +13,19 @@ It counts only writes to SSDs. An event trace (ETW, the
 Microsoft-Windows-Kernel-File provider, as Resource Monitor uses) reports
 every write with its process and file. Writes to volumes on drives without
 seek penalty (SSDs) are counted; hard disks, USB hard disks, network shares,
-pipes and the like are not. Writes to files that were already open when the
-trace started can't be placed on a drive and are counted, to be safe. Each
+pipes and the like are not. Drives whose type Windows can't tell (such as some
+USB sticks), and writes to files that were already open when the trace started
+and so can't be placed on a drive, are counted, to be safe. Each
 cached write is logged once on the fast path and, when that can't take it,
 again on the IRP path; the repeat is skipped.
 
 If the trace can't start, the app reads each process's cumulative write
 counter instead (`GetProcessIoCounters`, the same number Task Manager's
 "I/O write bytes" column shows), which covers all drives and network shares,
-says so on the Activity tab and tries the trace again every minute.
+says so on the Activity tab and tries the trace again every minute. A trace
+that is stopped from outside while the app runs is restarted. If Windows drops
+trace events because they come faster than they can be read, or writes were
+missed during a restart, the Activity tab says that the totals may be too low.
 
 Every 2 seconds the growth is added to a rolling per-application window.
 Processes with the same executable name are summed, and writes by processes
@@ -60,7 +66,8 @@ Notes:
 ## Window
 
 Click the tray icon (or start the app from the Start menu) to open the
-window. Closing it only hides it; the monitor keeps running in the tray.
+window. Closing it only hides it; the monitor keeps running in the tray. The
+title bar shows the version you are running.
 
 - **Activity**: the total write rate of all processes over the last few
   minutes, and a table of every application that wrote inside the
@@ -183,7 +190,7 @@ these print to the terminal you start them from):
 | *(none)* | run in the tray (with administrator rights) |
 | `--watch` | print top writers and alerts to the console (from an admin terminal to see all processes) |
 | `--test` | sample write counters 5 times and exit |
-| `--print-config` | write a default config file and exit |
+| `--print-config` | write a default config file and exit; an existing one is left unchanged |
 | `--notify-test` | send a test notification and exit |
 | `--uninstall` | remove the Start-menu shortcut and the logon task |
-| `--config <path>` | use another config file (the log goes next to it) |
+| `--config <path>` | use another config file (the log goes next to it); not passed on to the **Start with Windows** task |

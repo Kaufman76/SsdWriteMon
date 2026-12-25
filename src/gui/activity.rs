@@ -483,7 +483,10 @@ pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
     });
     match result {
         Ok(()) => {
-            if !inner.settings.dirty.get() {
+            if inner.settings.dirty.get() {
+                // Keep the unsaved edits, but saving them must not undo this.
+                super::settings::sync_ignored(inner, &name, !ignored);
+            } else {
                 super::settings::load(inner);
             }
         }

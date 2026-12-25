@@ -6,7 +6,7 @@
 //!                    configured interval
 //!   --watch          headless console mode: print top writers + breaches
 //!   --test           one-shot sampler self-test (Phase 1 harness)
-//!   --print-config   write a default config file and exit
+//!   --print-config   write a default config file, unless there is one, and exit
 //!   --notify-test    send a test notification and exit
 //!   --uninstall      remove the Start-menu shortcut and the logon task
 //!   --config <path>  use this config file instead of %APPDATA%\SsdWriteMon
@@ -42,7 +42,7 @@ Usage: ssd-writemon [--watch | --test | --print-config | --notify-test | --unins
   (no mode)        run in the system tray, with administrator rights (default)
   --watch          print top writers and alerts to the console
   --test           sample process write counters 5 times and exit
-  --print-config   write a default config file and exit
+  --print-config   write a default config file, unless there is one, and exit
   --notify-test    send a test notification and exit
   --uninstall      remove the Start-menu shortcut and the logon task
   --config <path>  use this config file instead of %APPDATA%\\SsdWriteMon\\config.toml";
@@ -122,8 +122,13 @@ fn run(args: &[String], tray_mode: bool) -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--print-config") {
-        Config::default().save()?;
-        println!("wrote default config to {}", Config::path()?.display());
+        let path = Config::path()?;
+        if path.exists() {
+            println!("{} already exists and was left unchanged (delete or rename it to get a default one)", path.display());
+        } else {
+            Config::default().save()?;
+            println!("wrote default config to {}", path.display());
+        }
         return Ok(());
     }
     if args.iter().any(|a| a == "--notify-test") {
@@ -195,11 +200,21 @@ fn run(args: &[String], tray_mode: bool) -> Result<()> {
         // The task must start this copy: after installing, an older task may
         // still point at a previous location. The elevated copy started via
         // UAC below then re-points the task.
-        if elevation::task_exists() && elevation::task_runs_this_exe() && elevation::run_task().is_ok() {
+        // The task can't pass on --config, so that always goes through UAC.
+        let config = Config::path_override();
+        if config.is_none()
+            && elevation::task_exists()
+            && elevation::task_runs_this_exe()
+            && elevation::run_task().is_ok()
+        {
             gui::wait_and_signal_show(Duration::from_secs(20));
             return Ok(());
         }
-        return elevation::relaunch_elevated(elevation::ELEVATED)
+        let mut relaunch = elevation::ELEVATED.to_string();
+        if let Some(path) = config {
+            relaunch += &format!(" --config {}", elevation::quote_path(path));
+        }
+        return elevation::relaunch_elevated(&relaunch)
             .context("SSD Write Monitor needs administrator rights to monitor all processes");
     }
 
@@ -299,6 +314,14 @@ fn test_mode() -> Result<()> {
     Ok(())
 }
 
+/// Ctrl+C or a closed console ends `--watch` without dropping its trace, and
+/// the session would keep running: stop it, then let the default handler end
+/// the program.
+unsafe extern "system" fn on_console_end(_event: u32) -> windows::core::BOOL {
+    etw::stop_own_session(etw::Owner::Watch);
+    false.into()
+}
+
 /// Console mode: run the engine and report writers + threshold breaches.
 fn watch_mode() -> Result<()> {
     let cfg = Config::load()?;
@@ -320,9 +343,15 @@ fn watch_mode() -> Result<()> {
         .position(|a| a == "--duration")
         .and_then(|i| args.get(i + 1)?.parse::<u64>().ok())
         .map(Duration::from_secs);
-    let trace = if elevation::is_elevated() {
-        match etw::WriteTrace::start() {
-            Ok(t) => Some(t),
+    let mut trace = if elevation::is_elevated() {
+        match etw::WriteTrace::start(etw::Owner::Watch) {
+            Ok(t) => {
+                // SAFETY: registers a handler that lives as long as the program.
+                unsafe {
+                    let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_end), true);
+                }
+                Some(t)
+            }
             Err(e) => {
                 println!("SSD write tracing unavailable ({e:#}), counting writes to all drives");
                 None
@@ -334,6 +363,7 @@ fn watch_mode() -> Result<()> {
     println!("counting: {}", if trace.is_some() { "writes to SSDs (event tracing)" } else { "all drives (process counters)" });
 
     let mut engine = Engine::new(cfg);
+    let mut lost = 0;
     let start = Instant::now();
 
     loop {
@@ -344,6 +374,16 @@ fn watch_mode() -> Result<()> {
             Some(t) => engine.tick_trace(t)?,
             None => engine.tick()?,
         };
+        if let Some(n) = trace.as_ref().and_then(|t| t.lost()) {
+            if n > lost {
+                lost = n;
+                println!("some writes were missed, totals may be too low");
+            }
+        }
+        if trace.as_ref().is_some_and(|t| !t.running()) {
+            println!("SSD write tracing was stopped (another --watch?), counting writes to all drives");
+            trace = None;
+        }
 
         // Compact status line every tick.
         let top: Vec<String> = result

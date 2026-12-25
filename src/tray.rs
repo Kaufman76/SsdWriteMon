@@ -8,7 +8,7 @@
 
 use crate::alerts::{self, human_bytes, window_text};
 use crate::config::Config;
-use crate::etw::WriteTrace;
+use crate::etw::{Owner, WriteTrace};
 use crate::engine::Engine;
 use crate::gui::{Gui, GuiEvent, Snapshot};
 use crate::{elevation, icon};
@@ -21,15 +21,25 @@ use std::time::{Duration, Instant, SystemTime};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::WAIT_OBJECT_0;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, NORMAL_PRIORITY_CLASS};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
     QS_ALLINPUT, SM_CXSMICON, WM_QUIT,
 };
 
+/// Wait this long before starting the write trace again after it failed.
+const TRACE_RETRY: Duration = Duration::from_secs(60);
+
 /// Run the tray app. `show_window`: open the main window right away
 /// (interactive start) instead of only the tray icon (logon task).
 pub fn run(cfg: Config, show_window: bool) -> Result<()> {
+    // Task Scheduler starts programs below normal priority. On a busy CPU the
+    // trace would then be read too late, and Windows drops unread events.
+    // SAFETY: pseudo-handle of the current process.
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+    }
     if let Some(e) = alerts::init_sender(&cfg) {
         alerts::show(
             "SsdWriteMon: notifications sent as Windows PowerShell",
@@ -53,7 +63,7 @@ pub fn run(cfg: Config, show_window: bool) -> Result<()> {
     }
     let result = ui.run(rx);
     // The sampler thread dies with the process without dropping its trace.
-    crate::etw::stop_own_session();
+    crate::etw::stop_own_session(Owner::Tray);
     result
 }
 
@@ -68,7 +78,11 @@ fn worker(cfg: Config, paused: Arc<AtomicBool>, tx: Sender<Snapshot>) {
     // counters stand in (all drives), and it is tried again each minute.
     let mut trace: Option<WriteTrace> = None;
     let mut trace_error: Option<String> = None;
+    let mut trace_started = Instant::now();
     let mut next_try = Instant::now();
+    // Loss counter of the running trace, and when writes were last missed.
+    let mut lost = 0;
+    let mut missed: Option<Instant> = None;
 
     loop {
         // Pick up edits to the config file (settings page or Notepad).
@@ -97,32 +111,55 @@ fn worker(cfg: Config, paused: Arc<AtomicBool>, tx: Sender<Snapshot>) {
 
         let cfg = engine.config().clone();
         if trace.is_none() && Instant::now() >= next_try {
-            match WriteTrace::start() {
+            match WriteTrace::start(Owner::Tray) {
                 Ok(t) => {
                     trace = Some(t);
                     trace_error = None;
+                    trace_started = Instant::now();
+                    lost = 0;
                 }
                 Err(e) => {
                     trace_error = Some(format!("SSD write tracing unavailable ({e:#}), counting writes to all drives"));
-                    next_try = Instant::now() + Duration::from_secs(60);
+                    next_try = Instant::now() + TRACE_RETRY;
                 }
             }
         }
         let scope = if trace.is_some() { "SSD" } else { "all drives" };
-        let error = config_error.clone().or_else(|| trace_error.clone());
+        // While paused the engine raises no alerts and starts no cooldowns.
+        engine.set_paused(paused.load(Ordering::Relaxed));
         let result = match &trace {
             Some(t) => engine.tick_trace(t),
             None => engine.tick(),
         };
+
+        if let Some(n) = trace.as_ref().and_then(|t| t.lost()) {
+            if n > lost {
+                lost = n;
+                missed = Some(Instant::now());
+            }
+        }
+        if trace.as_ref().is_some_and(|t| !t.running()) {
+            // Stopped from outside: start it again on the next round, or, if
+            // that happens over and over, after a while.
+            trace = None;
+            trace_error = Some("SSD write tracing was stopped, counting writes to all drives".into());
+            missed = Some(Instant::now());
+            next_try = Instant::now();
+            if trace_started.elapsed() < TRACE_RETRY {
+                next_try += TRACE_RETRY;
+            }
+        }
+        // Missed writes matter as long as they'd be inside the window.
+        let window = Duration::from_secs(cfg.interval_secs());
+        let missed_text = missed
+            .filter(|t| t.elapsed() < window)
+            .map(|_| "some writes were missed, totals may be too low".to_string());
+        let error = config_error.clone().or_else(|| trace_error.clone()).or(missed_text);
         let snapshot = match result {
             Ok(r) => {
-                let mut new_alerts = 0;
-                if !paused.load(Ordering::Relaxed) {
-                    for app in &r.breaches {
-                        alerts::notify_breach(app, &cfg, r.window);
-                        alerts::log_breach(app, r.window);
-                        new_alerts += 1;
-                    }
+                for app in &r.breaches {
+                    alerts::notify_breach(app, &cfg, r.window);
+                    alerts::log_breach(app, r.window);
                 }
                 Snapshot {
                     apps: r.apps,
@@ -132,7 +169,7 @@ fn worker(cfg: Config, paused: Arc<AtomicBool>, tx: Sender<Snapshot>) {
                     alerts_enabled: cfg.alert.enabled,
                     total_bps: r.total_bps,
                     sample_secs: cfg.sample_secs(),
-                    new_alerts,
+                    new_alerts: r.breaches.len(),
                     error,
                     scope,
                 }
