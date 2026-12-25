@@ -3,7 +3,7 @@
 A small Windows 11 tray app that warns you when an application writes too much
 to disk — by default, more than **50 GiB within 60 minutes**.
 
-Made by Claude Opus 5.5/5.6 :-)
+Made by Claude Opus 5.5/5.6 with some Qwen 4 consultations :-)
 
 <img width="926" height="613" alt="image" src="https://github.com/user-attachments/assets/b7f9e24e-5b71-4e45-ac04-8c938cf49f56" />
 
