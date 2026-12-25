@@ -84,13 +84,12 @@ title bar shows the version you are running.
 
 - **Activity**: the total write rate of all processes over the last few
   minutes, and a table of every application that wrote inside the
-  measurement window: the program that started it ("+2": and two others),
-  number of processes, bytes written, average and current rate, share of the
-  alert limit and status. Click a column header to sort. Apps over the limit
-  are red, ignored apps grey. Double-click an app for details of its
-  processes: path, start and exit time, who started them, and what their files
-  say about themselves. Right-click it to ignore it (or stop ignoring it), or
-  to open the file's properties while it exists.
+  measurement window: number of processes, bytes written, average and
+  current rate, share of the alert limit and status. Click a column header to
+  sort. Apps over the limit are red, ignored apps grey. Double-click an app
+  for details of its processes: path, start and exit time, who started them,
+  and what their files say about themselves. Right-click it to ignore it (or
+  stop ignoring it), or to open the file's properties while it exists.
 - **Alerts**: the alert history, newest first, with buttons to refresh, open
   the log file and clear the history.
 - **Settings**: the alert limit, time window, repeat interval, how often

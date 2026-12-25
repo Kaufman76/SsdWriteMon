@@ -52,23 +52,6 @@ pub struct WriterStat {
     pub volume_bytes: u64,
 }
 
-impl AppStat {
-    /// Names of the programs that started this one, the one whose processes
-    /// wrote most first.
-    pub fn starters(&self) -> Vec<&str> {
-        let mut by_name: Vec<(&str, u64)> = Vec::new();
-        for w in &self.writers {
-            let Some(s) = w.proc.starter() else { continue };
-            match by_name.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&s.name)) {
-                Some((_, bytes)) => *bytes += w.volume_bytes,
-                None => by_name.push((&s.name, w.volume_bytes)),
-            }
-        }
-        by_name.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
-        by_name.into_iter().map(|(n, _)| n).collect()
-    }
-}
-
 /// Result of one monitoring tick.
 #[derive(Debug, Clone)]
 pub struct TickResult {
@@ -517,13 +500,13 @@ mod tests {
         let app = &r.apps[0];
         assert_eq!((app.volume_bytes, app.pid_count), (150, 0));
         assert_eq!(app.writers.iter().map(|w| w.volume_bytes).collect::<Vec<_>>(), [100, 50]);
-        assert_eq!(app.starters(), ["a.exe", "b.exe"]);
+        assert_eq!(app.writers[0].proc.ancestors()[0].name, "a.exe");
         assert!(!app.more_writers);
         // The first writes leave the window, and `a` with them.
         let r = e.process_writes(at(3700), &[], &[]);
         assert_eq!(r.apps[0].writers.len(), 1);
         assert_eq!(r.apps[0].writers[0].volume_bytes, 40);
-        assert_eq!(r.apps[0].starters(), ["b.exe"]);
+        assert_eq!(r.apps[0].writers[0].proc.ancestors()[0].name, "b.exe");
         assert!(e.process_writes(at(9000), &[], &[]).apps.is_empty());
         assert!(e.writers.is_empty());
     }

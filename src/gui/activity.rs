@@ -29,7 +29,6 @@ pub const GRAPH_POINTS: usize = 150;
 #[derive(Clone, Copy, PartialEq)]
 enum Col {
     Name,
-    Starter,
     Procs,
     Written,
     Average,
@@ -38,22 +37,18 @@ enum Col {
     Status,
 }
 
-const COLUMNS: [(Col, &str, i32, bool); 8] = [
-    (Col::Name, "Application", 185, false),
-    (Col::Starter, "Started by", 140, false),
-    (Col::Procs, "Processes", 70, true),
-    (Col::Written, "Written in window", 115, true),
-    (Col::Average, "Average rate", 95, true),
-    (Col::Now, "Current rate", 95, true),
-    (Col::Percent, "% of limit", 75, true),
-    (Col::Status, "Status", 70, false),
+const COLUMNS: [(Col, &str, i32, bool); 7] = [
+    (Col::Name, "Application", 230, false),
+    (Col::Procs, "Processes", 75, true),
+    (Col::Written, "Written in window", 130, true),
+    (Col::Average, "Average rate", 105, true),
+    (Col::Now, "Current rate", 105, true),
+    (Col::Percent, "% of limit", 80, true),
+    (Col::Status, "Status", 110, false),
 ];
-/// Index of the Written column, by which the list is sorted at first.
-const WRITTEN: usize = 3;
 
 struct Row {
     name: String,
-    starter: String,
     procs: usize,
     written: u64,
     avg: f64,
@@ -69,7 +64,6 @@ impl Row {
     fn cell(&self, col: Col) -> String {
         match col {
             Col::Name => self.name.clone(),
-            Col::Starter => self.starter.clone(),
             Col::Procs => {
                 if self.procs == 0 {
                     "exited".into()
@@ -96,7 +90,6 @@ impl Row {
     fn cmp(&self, other: &Row, col: Col) -> Ordering {
         let by = match col {
             Col::Name => self.name.to_lowercase().cmp(&other.name.to_lowercase()),
-            Col::Starter => self.starter.to_lowercase().cmp(&other.starter.to_lowercase()),
             Col::Procs => self.procs.cmp(&other.procs),
             Col::Written | Col::Percent => self.written.cmp(&other.written),
             Col::Average => self.avg.total_cmp(&other.avg),
@@ -132,7 +125,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             rows: RefCell::default(),
-            sort: Cell::new((WRITTEN, true)), // largest first
+            sort: Cell::new((2, true)), // Written, largest first
             selected: RefCell::default(),
             updating: Cell::new(false),
             points: RefCell::new(VecDeque::with_capacity(GRAPH_POINTS)),
@@ -173,7 +166,7 @@ impl Controls {
             util::add_column(list, i, title, scale(*width, dpi), *right);
         }
         let c = Self { summary, graph, list };
-        c.set_sort_arrow(WRITTEN, true);
+        c.set_sort_arrow(2, true);
         c
     }
 
@@ -239,7 +232,6 @@ pub fn update(inner: &Inner, snap: &Snapshot) {
         .iter()
         .map(|a| Row {
             name: a.name.clone(),
-            starter: starter_text(&a.starters()),
             procs: a.pid_count,
             written: a.volume_bytes,
             avg: a.bytes_per_sec,
@@ -272,15 +264,6 @@ pub fn update(inner: &Inner, snap: &Snapshot) {
     };
     if inner.visible() && inner.tab.get() == 0 {
         refresh(inner);
-    }
-}
-
-/// "explorer.exe", or "explorer.exe +2" with two other starters.
-fn starter_text(names: &[&str]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.to_string(),
-        [first, rest @ ..] => format!("{first} +{}", rest.len()),
     }
 }
 
@@ -400,8 +383,7 @@ pub fn notify(inner: &Inner, lp: LPARAM) -> Option<LRESULT> {
                 let col = nm.iSubItem.max(0) as usize;
                 let (old_col, old_desc) = st.sort.get();
                 // Names sort A→Z first, numbers largest first.
-                let text = matches!(COLUMNS.get(col), Some((Col::Name | Col::Starter, ..)));
-                let desc = if col == old_col { !old_desc } else { !text };
+                let desc = if col == old_col { !old_desc } else { col != 0 };
                 st.sort.set((col, desc));
                 sort_rows(&mut st.rows.borrow_mut(), (col, desc));
                 inner.c.get().act.set_sort_arrow(col, desc);

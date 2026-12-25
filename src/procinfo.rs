@@ -89,12 +89,6 @@ impl Proc {
         self.ancestors.get().map_or(&[], Vec::as_slice)
     }
 
-    /// The program that started this one. Copies of the same program are
-    /// skipped: that a browser starts itself says nothing.
-    pub fn starter(&self) -> Option<&Arc<Id>> {
-        self.ancestors().iter().find(|a| !a.name.eq_ignore_ascii_case(&self.id.name))
-    }
-
     /// It was started by a process, but not one we know.
     pub fn starter_unknown(&self) -> bool {
         self.parent_pid != 0 && self.ancestors().is_empty()
@@ -479,13 +473,6 @@ mod tests {
         let p = t.get(49).unwrap();
         assert_eq!(p.ancestors().len(), MAX_ANCESTORS);
         assert_eq!(p.ancestors()[0].name, "48.exe");
-    }
-
-    #[test]
-    fn starter_skips_copies_of_the_program() {
-        let p = Proc::for_test(5, "chrome.exe", &["Chrome.exe", "explorer.exe"]);
-        assert_eq!(p.starter().unwrap().name, "explorer.exe");
-        assert!(Proc::for_test(5, "chrome.exe", &["chrome.exe"]).starter().is_none());
     }
 
     #[test]
