@@ -12,6 +12,7 @@
 //! is held across a SendMessage, because controls call back synchronously.
 
 mod activity;
+mod details;
 mod graph;
 mod history;
 mod settings;
@@ -101,6 +102,8 @@ struct Inner {
     font: Cell<HFONT>,
     tab: Cell<usize>,
     c: Cell<Controls>,
+    /// The Details window, once it has been opened.
+    details: Cell<HWND>,
     paused: Cell<bool>,
     events: RefCell<Vec<GuiEvent>>,
     activity: activity::State,
@@ -238,6 +241,7 @@ impl Gui {
                 font: Cell::new(HFONT::default()),
                 tab: Cell::new(0),
                 c: Cell::new(Controls::default()),
+                details: Cell::new(HWND::default()),
                 paused: Cell::new(false),
                 events: RefCell::new(Vec::new()),
                 activity: activity::State::default(),
@@ -331,6 +335,9 @@ impl Gui {
     /// Keyboard navigation (Tab, Enter) between the window's controls.
     /// Returns true if the message was consumed.
     pub fn translate(&self, msg: &MSG) -> bool {
+        if details::translate(&self.inner, msg) {
+            return true;
+        }
         let hwnd = self.inner.hwnd.get();
         // SAFETY: plain dialog-manager call on our own window.
         unsafe { IsWindowVisible(hwnd).as_bool() && IsDialogMessageW(hwnd, msg).as_bool() }

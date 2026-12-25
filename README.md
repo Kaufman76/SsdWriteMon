@@ -19,6 +19,12 @@ and so can't be placed on a drive, are counted, to be safe. Each
 cached write is logged once on the fast path and, when that can't take it,
 again on the IRP path; the repeat is skipped.
 
+Since Windows 11 22H2, files copied with the Windows copy functions (Total
+Commander, Explorer, robocopy, …) are written by the kernel, in the name of
+the *System* process. Such writes are charged to the program that opened the
+file, i.e. the one copying. What stays under *System* are its own files, and
+files that were already open when the trace started.
+
 If the trace can't start, the app reads each process's cumulative write
 counter instead (`GetProcessIoCounters`, the same number Task Manager's
 "I/O write bytes" column shows), which covers all drives and network shares,
@@ -30,6 +36,13 @@ missed during a restart, the Activity tab says that the totals may be too low.
 Every 2 seconds the growth is added to a rolling per-application window.
 Processes with the same executable name are summed, and writes by processes
 that have already exited still count until they age out of the window.
+
+The path of each writing process, the programs that started it, its command
+line and its file's version information are recorded while it runs, so you can
+still tell what it was after an installer has deleted it from its temporary
+folder. A process that exits within about a second may be gone before its
+command line and version information are read; path and starter are known
+anyway. All this is kept in memory only, not in the log.
 
 CPU cost, measured on an i7-13700HX while writing 5 GiB to an SSD and a USB
 hard disk (433,000 writes in about 50 s): the trace used 0.3 % of one core
@@ -73,8 +86,10 @@ title bar shows the version you are running.
   minutes, and a table of every application that wrote inside the
   measurement window: number of processes, bytes written, average and
   current rate, share of the alert limit and status. Click a column header to
-  sort. Apps over the limit are red, ignored apps grey. Right-click an app to
-  ignore it (or stop ignoring it).
+  sort. Apps over the limit are red, ignored apps grey. Double-click an app
+  for details of its processes: path, start and exit time, who started them,
+  and what their files say about themselves. Right-click it to ignore it (or
+  stop ignoring it), or to open the file's properties while it exists.
 - **Alerts**: the alert history, newest first, with buttons to refresh, open
   the log file and clear the history.
 - **Settings**: the alert limit, time window, repeat interval, how often
@@ -150,6 +165,13 @@ chip redrawn on the pixel grid (`res\chip <size>.png`), made by
 
 `examples\etw_probe.rs` is the benchmark used for the CPU figures above
 (`cargo build --release --example etw_probe`; see the comment at its top).
+
+Some tests need administrator rights and are skipped by default. From an
+admin terminal (they share one trace session, so one at a time):
+
+```powershell
+cargo test -- --ignored --test-threads=1
+```
 
 ### Building the installer
 

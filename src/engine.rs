@@ -8,16 +8,22 @@
 //! Keeping the history per name (not per PID) means writes from processes that
 //! have already exited still count, so an app that spawns many short-lived
 //! writers is caught, and a process that stopped writing ages out of the window.
+//! Within each name the biggest writing processes are kept too, to tell what
+//! they were and who started them.
 
 use crate::config::Config;
 use crate::etw::WriteTrace;
-use crate::monitor::{list_processes, sample_processes, ProcSample};
+use crate::monitor::{list_processes, sample_processes, ProcEntry, ProcSample};
+use crate::procinfo::{Proc, Table};
 use anyhow::Result;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Number of buckets the measurement window is split into.
 const BUCKETS_PER_WINDOW: u32 = 120;
+/// Writing processes kept per application. More only if they all write at once.
+const MAX_WRITERS: usize = 50;
 
 /// Per-application (process-name) write stats over the measurement window.
 #[derive(Debug, Clone)]
@@ -33,6 +39,17 @@ pub struct AppStat {
     pub current_bps: f64,
     pub exceeded: bool,
     pub whitelisted: bool,
+    /// The processes behind it, biggest writer first.
+    pub writers: Vec<WriterStat>,
+    /// There were more, smaller ones.
+    pub more_writers: bool,
+}
+
+/// What one process wrote during the current window.
+#[derive(Debug, Clone)]
+pub struct WriterStat {
+    pub proc: Arc<Proc>,
+    pub volume_bytes: u64,
 }
 
 /// Result of one monitoring tick.
@@ -56,13 +73,89 @@ struct ProcState {
     write_bytes: Option<u64>,
 }
 
+/// Bytes written, in buckets of (bucket start, bytes).
+#[derive(Default)]
+struct Buckets(VecDeque<(Instant, u64)>);
+
+impl Buckets {
+    fn add(&mut self, now: Instant, bucket_len: Duration, delta: u64) {
+        match self.0.back_mut() {
+            Some((start, bytes)) if now.duration_since(*start) < bucket_len => {
+                *bytes = bytes.saturating_add(delta);
+            }
+            _ => self.0.push_back((now, delta)),
+        }
+    }
+
+    /// Drop what was written before `cutoff`; false if nothing is left.
+    fn expire(&mut self, cutoff: Option<Instant>) -> bool {
+        while self.0.front().is_some_and(|(t, _)| cutoff.is_some_and(|c| *t < c)) {
+            self.0.pop_front();
+        }
+        !self.0.is_empty()
+    }
+
+    fn sum(&self) -> u64 {
+        self.0.iter().fold(0, |a, (_, b)| a.saturating_add(*b))
+    }
+}
+
+/// The processes that wrote under one application name.
+#[derive(Default)]
+struct Writers {
+    list: Vec<Writer>,
+    dropped: bool,
+}
+
+struct Writer {
+    proc: Arc<Proc>,
+    buckets: Buckets,
+    last: Instant,
+}
+
+impl Writers {
+    fn add(&mut self, now: Instant, bucket_len: Duration, proc: &Arc<Proc>, delta: u64) {
+        let i = self.list.iter().position(|w| Arc::ptr_eq(&w.proc, proc)).unwrap_or_else(|| {
+            self.list.push(Writer { proc: proc.clone(), buckets: Buckets::default(), last: now });
+            self.list.len() - 1
+        });
+        self.list[i].last = now;
+        self.list[i].buckets.add(now, bucket_len, delta);
+    }
+
+    /// Forget the smallest writers over the maximum, except those writing now.
+    fn trim(&mut self, now: Instant) {
+        while self.list.len() > MAX_WRITERS {
+            let idle = self.list.iter().enumerate().filter(|(_, w)| w.last != now);
+            let Some((i, _)) = idle.min_by_key(|(_, w)| w.buckets.sum()) else { return };
+            self.list.swap_remove(i);
+            self.dropped = true;
+        }
+    }
+
+    fn stats(&self) -> Vec<WriterStat> {
+        let mut out: Vec<WriterStat> = self
+            .list
+            .iter()
+            .map(|w| WriterStat { proc: w.proc.clone(), volume_bytes: w.buckets.sum() })
+            .collect();
+        out.sort_by_key(|w| std::cmp::Reverse(w.volume_bytes));
+        out
+    }
+}
+
 pub struct Engine {
     config: Config,
     started: Instant,
     /// pid -> last observed state, for every process in the previous snapshot.
     procs: HashMap<u32, ProcState>,
-    /// app name -> buckets of (bucket start, bytes written in bucket).
-    history: HashMap<String, VecDeque<(Instant, u64)>>,
+    /// Who the processes are, while the counters are in use (the trace has
+    /// its own table).
+    table: Table,
+    /// app name -> bytes written.
+    history: HashMap<String, Buckets>,
+    /// app name -> processes that wrote them.
+    writers: HashMap<String, Writers>,
     /// app name -> last alert instant (cooldown).
     last_alert: HashMap<String, Instant>,
     /// Time of the previous tick (None before the first).
@@ -78,7 +171,9 @@ impl Engine {
             config,
             started: Instant::now(),
             procs: HashMap::new(),
+            table: Table::default(),
             history: HashMap::new(),
+            writers: HashMap::new(),
             last_alert: HashMap::new(),
             last_tick: None,
             primed: false,
@@ -102,28 +197,41 @@ impl Engine {
 
     /// Take one sample and evaluate thresholds.
     pub fn tick(&mut self) -> Result<TickResult> {
-        let samples = sample_processes()?;
+        let list = list_processes()?;
+        let samples = sample_processes(&list);
+        self.table.sync(&list);
         Ok(self.process(Instant::now(), &samples))
     }
 
     /// Like `tick`, with the writes a trace counted since the last call.
     pub fn tick_trace(&mut self, trace: &WriteTrace) -> Result<TickResult> {
-        let procs = list_processes()?;
-        let mut live: HashMap<String, usize> = HashMap::new();
-        for (_, name) in &procs {
-            *live.entry(name.clone()).or_default() += 1;
-        }
-        let deltas = trace.drain();
+        let list = list_processes()?;
+        let writes = trace.drain();
         // Counter baselines go stale while tracing: start afresh on return.
         self.procs.clear();
+        self.table = Table::default();
         self.primed = false;
-        Ok(self.account(Instant::now(), deltas, live, procs.len()))
+        Ok(self.process_writes(Instant::now(), &writes, &list))
+    }
+
+    /// Feed the writes counted per process up to `now`, and who is running.
+    fn process_writes(&mut self, now: Instant, writes: &[(Arc<Proc>, u64)], list: &[ProcEntry]) -> TickResult {
+        let mut live: HashMap<String, usize> = HashMap::new();
+        for e in list {
+            *live.entry(e.name.clone()).or_default() += 1;
+        }
+        let mut deltas: HashMap<String, u64> = HashMap::new();
+        for (proc, bytes) in writes {
+            *deltas.entry(proc.id.name.clone()).or_default() += bytes;
+        }
+        self.account(now, deltas, writes, live, list.len())
     }
 
     /// Feed one snapshot taken at `now` (split out from `tick` for testing).
     pub fn process(&mut self, now: Instant, samples: &[ProcSample]) -> TickResult {
         // 1. Per-PID deltas, summed per name.
         let mut deltas: HashMap<String, u64> = HashMap::new();
+        let mut writes = Vec::new();
         let mut live: HashMap<String, usize> = HashMap::new();
         let mut next_procs = HashMap::with_capacity(samples.len());
         for s in samples {
@@ -152,6 +260,10 @@ impl Engine {
             };
             if delta > 0 {
                 *deltas.entry(s.name.clone()).or_default() += delta;
+                if let Some(p) = self.table.get(s.pid) {
+                    self.table.want_details(&p);
+                    writes.push((p, delta));
+                }
             }
             next_procs.insert(
                 s.pid,
@@ -163,7 +275,7 @@ impl Engine {
         }
         self.procs = next_procs;
         self.primed = true;
-        self.account(now, deltas, live, samples.len())
+        self.account(now, deltas, &writes, live, samples.len())
     }
 
     /// Add per-app write deltas taken at `now` and evaluate thresholds.
@@ -171,6 +283,7 @@ impl Engine {
         &mut self,
         now: Instant,
         deltas: HashMap<String, u64>,
+        writes: &[(Arc<Proc>, u64)],
         live: HashMap<String, usize>,
         total_processes: usize,
     ) -> TickResult {
@@ -188,24 +301,21 @@ impl Engine {
 
         // 2. Add deltas into time buckets.
         for (name, &delta) in &deltas {
-            let buckets = self.history.entry(name.clone()).or_default();
-            match buckets.back_mut() {
-                Some((start, bytes)) if now.duration_since(*start) < bucket_len => {
-                    *bytes = bytes.saturating_add(delta);
-                }
-                _ => buckets.push_back((now, delta)),
-            }
+            self.history.entry(name.clone()).or_default().add(now, bucket_len, delta);
+        }
+        for (proc, delta) in writes.iter().filter(|(_, d)| *d > 0) {
+            self.writers.entry(proc.id.name.clone()).or_default().add(now, bucket_len, proc, *delta);
         }
 
         // 3. Drop buckets that left the window, and apps with nothing left.
-        if let Some(cutoff) = now.checked_sub(interval) {
-            for buckets in self.history.values_mut() {
-                while buckets.front().is_some_and(|(t, _)| *t < cutoff) {
-                    buckets.pop_front();
-                }
-            }
-        }
-        self.history.retain(|_, b| !b.is_empty());
+        let cutoff = now.checked_sub(interval);
+        self.history.retain(|_, b| b.expire(cutoff));
+        let history = &self.history;
+        self.writers.retain(|name, w| {
+            w.list.retain_mut(|w| w.buckets.expire(cutoff));
+            w.trim(now);
+            history.contains_key(name)
+        });
 
         // 4. Per-app stats.
         let window = now.duration_since(self.started).min(interval);
@@ -215,7 +325,8 @@ impl Engine {
             .history
             .iter()
             .map(|(name, buckets)| {
-                let volume = buckets.iter().fold(0u64, |a, (_, b)| a.saturating_add(*b));
+                let volume = buckets.sum();
+                let writers = self.writers.get(name);
                 let whitelisted = self.config.is_whitelisted(name);
                 AppStat {
                     name: name.clone(),
@@ -228,6 +339,8 @@ impl Engine {
                         && threshold > 0
                         && volume >= threshold,
                     whitelisted,
+                    writers: writers.map(Writers::stats).unwrap_or_default(),
+                    more_writers: writers.is_some_and(|w| w.dropped),
                 }
             })
             .filter(|a| a.volume_bytes > 0)
@@ -373,6 +486,47 @@ mod tests {
         assert_eq!(r.breaches.len(), 1);
         let r = e.process(t0 + Duration::from_secs(6), &[p(1, "a.exe", 5 * GIB)]);
         assert!(r.breaches.is_empty());
+    }
+
+    #[test]
+    fn writers_are_kept_after_their_exit() {
+        let mut e = Engine::new(cfg(1.0, 60));
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let a = Proc::for_test(1, "setup.exe", &["a.exe", "explorer.exe"]);
+        let b = Proc::for_test(2, "setup.exe", &["b.exe"]);
+        e.process_writes(at(0), &[(a.clone(), 100), (b.clone(), 10)], &[]);
+        let r = e.process_writes(at(1800), &[(b, 40)], &[]);
+        let app = &r.apps[0];
+        assert_eq!((app.volume_bytes, app.pid_count), (150, 0));
+        assert_eq!(app.writers.iter().map(|w| w.volume_bytes).collect::<Vec<_>>(), [100, 50]);
+        assert_eq!(app.writers[0].proc.ancestors()[0].name, "a.exe");
+        assert!(!app.more_writers);
+        // The first writes leave the window, and `a` with them.
+        let r = e.process_writes(at(3700), &[], &[]);
+        assert_eq!(r.apps[0].writers.len(), 1);
+        assert_eq!(r.apps[0].writers[0].volume_bytes, 40);
+        assert_eq!(r.apps[0].writers[0].proc.ancestors()[0].name, "b.exe");
+        assert!(e.process_writes(at(9000), &[], &[]).apps.is_empty());
+        assert!(e.writers.is_empty());
+    }
+
+    #[test]
+    fn only_the_biggest_writers_are_kept() {
+        let mut e = Engine::new(cfg(1.0, 60));
+        let t0 = Instant::now();
+        let n = 3 * MAX_WRITERS as u64;
+        let mut last = None;
+        for i in 0..n {
+            // The biggest comes first.
+            let p = Proc::for_test(i as u32, "cc.exe", &["make.exe"]);
+            last = Some(e.process_writes(t0 + Duration::from_secs(i), &[(p, 1000 - i)], &[]));
+        }
+        let app = last.unwrap().apps.remove(0);
+        assert_eq!(app.writers.len(), MAX_WRITERS);
+        assert_eq!(app.writers[0].volume_bytes, 1000);
+        assert_eq!(app.volume_bytes, (0..n).map(|i| 1000 - i).sum::<u64>());
+        assert!(app.more_writers);
     }
 
     #[test]

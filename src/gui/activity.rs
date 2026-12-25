@@ -2,12 +2,13 @@
 //! virtual (owner-data) list of every app that wrote inside the window.
 
 use super::util::{self, rate_text, scale, send};
-use super::{graph, Inner, Snapshot};
+use super::{details, graph, Inner, Snapshot};
 use crate::alerts::{human_bytes, window_text};
 use crate::config::Config;
+use crate::engine::WriterStat;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, HFONT};
@@ -55,6 +56,8 @@ struct Row {
     percent: f64,
     over: bool,
     ignored: bool,
+    writers: Vec<WriterStat>,
+    more_writers: bool,
 }
 
 impl Row {
@@ -116,9 +119,6 @@ pub struct State {
     updating: Cell<bool>,
     pub points: RefCell<VecDeque<f64>>,
     pub summary: RefCell<Summary>,
-    /// Executable paths found so far, by lower-case app name (kept, so
-    /// Properties still works after the app has exited).
-    paths: RefCell<HashMap<String, String>>,
 }
 
 impl Default for State {
@@ -130,7 +130,6 @@ impl Default for State {
             updating: Cell::new(false),
             points: RefCell::new(VecDeque::with_capacity(GRAPH_POINTS)),
             summary: RefCell::default(),
-            paths: RefCell::default(),
         }
     }
 }
@@ -240,6 +239,8 @@ pub fn update(inner: &Inner, snap: &Snapshot) {
             percent: a.volume_bytes as f64 * 100.0 / limit,
             over: a.exceeded,
             ignored: a.whitelisted,
+            writers: a.writers.clone(),
+            more_writers: a.more_writers,
         })
         .collect();
     sort_rows(&mut rows, inner.activity.sort.get());
@@ -405,6 +406,10 @@ pub fn notify(inner: &Inner, lp: LPARAM) -> Option<LRESULT> {
                 }
                 Some(LRESULT(0))
             }
+            NM_DBLCLK => {
+                show_details(inner);
+                Some(LRESULT(0))
+            }
             NM_CUSTOMDRAW => {
                 let cd = &mut *(lp.0 as *mut NMLVCUSTOMDRAW);
                 if cd.nmcd.dwDrawStage == CDDS_PREPAINT {
@@ -433,15 +438,16 @@ pub fn notify(inner: &Inner, lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
-/// Right-click on the list: ignore / stop ignoring the selected app, or
-/// open its executable's Properties (greyed out when there is no file,
-/// as for System or Registry).
+/// Right-click on the list: ignore / stop ignoring the selected app, show
+/// what is known about its processes, or open its executable's Properties
+/// (greyed out when there is no file, as for System, or not any more).
 pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
     let Some(name) = inner.activity.selected.borrow().clone() else { return };
     let ignored = Config::load().map(|c| c.is_whitelisted(&name)).unwrap_or(false);
     let path = exe_path(&inner.activity, &name);
     const CMD: usize = 1;
     const PROPERTIES: usize = 2;
+    const DETAILS: usize = 3;
     // SAFETY: a temporary popup menu owned and destroyed here.
     let chosen = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -452,6 +458,7 @@ pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD, &HSTRING::from(label));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, DETAILS, &HSTRING::from("Details"));
         let flags = if path.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
         let _ = AppendMenuW(menu, flags, PROPERTIES, &HSTRING::from("Properties"));
         if x == -1 && y == -1 {
@@ -464,6 +471,10 @@ pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
         let _ = DestroyMenu(menu);
         r.0 as usize
     };
+    if chosen == DETAILS {
+        show_details(inner);
+        return;
+    }
     if chosen == PROPERTIES {
         if let Some(path) = path {
             show_properties(inner.hwnd.get(), &path);
@@ -504,25 +515,29 @@ pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
     }
 }
 
-/// Full path of the executable behind an app name: from a running process
-/// of that name, else from an earlier lookup. None for processes without a
-/// file (System, Registry, Memory Compression, ...).
+/// Path of an app's executable, if one of its writing processes' files still
+/// exists. None for processes without a file (System, Registry, ...).
 fn exe_path(st: &State, name: &str) -> Option<String> {
-    let key = name.to_lowercase();
-    let found = crate::monitor::list_processes().ok().and_then(|procs| {
-        procs
-            .into_iter()
-            .filter(|(_, n)| n.eq_ignore_ascii_case(name))
-            .find_map(|(pid, _)| crate::monitor::process_path(pid))
-    });
-    let mut paths = st.paths.borrow_mut();
-    match found {
-        Some(p) => {
-            paths.insert(key, p.clone());
-            Some(p)
-        }
-        None => paths.get(&key).cloned(),
-    }
+    let paths: Vec<String> = {
+        let rows = st.rows.borrow();
+        let row = rows.iter().find(|r| r.name == name)?;
+        row.writers.iter().filter_map(|w| w.proc.id.path.clone()).collect()
+    };
+    let mut tried = HashSet::new();
+    paths.into_iter().filter(|p| tried.insert(p.clone())).find(|p| std::path::Path::new(p).is_file())
+}
+
+/// Open the Details window for the selected app.
+fn show_details(inner: &Inner) {
+    let st = &inner.activity;
+    let Some(name) = st.selected.borrow().clone() else { return };
+    let window = st.summary.borrow().window;
+    let found = {
+        let rows = st.rows.borrow();
+        rows.iter().find(|r| r.name == name).map(|r| (r.written, r.writers.clone(), r.more_writers))
+    };
+    let Some((written, writers, more_writers)) = found else { return };
+    details::show(inner, &details::Subject { name: &name, written, window, writers: &writers, more_writers });
 }
 
 /// Explorer's Properties dialog for a file (modeless; it runs on its own).

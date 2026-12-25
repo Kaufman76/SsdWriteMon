@@ -24,6 +24,7 @@ mod icon;
 #[allow(dead_code)] // ico() is for build.rs
 mod iconfile;
 mod monitor;
+mod procinfo;
 mod registry;
 mod shortcut;
 mod system;
@@ -279,7 +280,7 @@ fn test_mode() -> Result<()> {
 
     // Which processes can this account read at all? (all but a few
     // protected ones when elevated, only the user's own otherwise)
-    let samples = monitor::sample_processes()?;
+    let samples = monitor::sample_processes(&monitor::list_processes()?);
     let mut hidden: Vec<&str> = samples
         .iter()
         .filter(|s| s.write_bytes.is_none())
@@ -296,7 +297,7 @@ fn test_mode() -> Result<()> {
     );
 
     for iter in 1..=5 {
-        let samples = monitor::sample_processes()?;
+        let samples = monitor::sample_processes(&monitor::list_processes()?);
         let mut rows: Vec<_> = samples
             .iter()
             .map(|s| {
