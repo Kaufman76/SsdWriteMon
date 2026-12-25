@@ -5,6 +5,7 @@ use crate::engine::AppStat;
 use crate::shortcut;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -78,10 +79,15 @@ pub fn show(title: &str, body: &str) {
         .show();
 }
 
+/// When `alerts.log` grows past this size, its oldest lines are dropped ...
+const MAX_LOG: u64 = 512 * 1024;
+/// ... down to this size, so that it isn't rewritten on every alert.
+const KEEP_LOG: usize = 256 * 1024;
+
 /// Append one line per alert to `alerts.log` next to the config file.
 pub fn log_breach(app: &AppStat, window: Duration) {
     let Ok(path) = Config::log_path() else { return };
-    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) else {
+    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) else {
         return;
     };
     let _ = writeln!(
@@ -93,6 +99,37 @@ pub fn log_breach(app: &AppStat, window: Duration) {
         window_text(window),
         human_bytes(app.bytes_per_sec as u64),
     );
+    let len = f.metadata().map_or(0, |m| m.len());
+    drop(f);
+    if len > MAX_LOG {
+        // The log stays as it is if this fails; the next alert tries again.
+        let _ = trim_log(&path, KEEP_LOG);
+    }
+}
+
+/// Keep only the newest whole lines of the log, at most `keep` bytes. The
+/// new file replaces the old one in one step, so a crash can't lose both.
+fn trim_log(path: &Path, keep: usize) -> std::io::Result<()> {
+    let data = std::fs::read(path)?;
+    // Own name per process: the tray app and `--watch` share the log.
+    let tmp = path.with_extension(format!("log.{}.tmp", std::process::id()));
+    let done = std::fs::write(&tmp, newest_lines(&data, keep)).and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// The last whole lines of `data` that fit in `keep` bytes.
+fn newest_lines(data: &[u8], keep: usize) -> &[u8] {
+    let Some(cut) = data.len().checked_sub(keep).filter(|&c| c > 0) else {
+        return data;
+    };
+    // From one byte earlier, in case a line starts exactly at the cut.
+    match data[cut - 1..].iter().position(|&b| b == b'\n') {
+        Some(i) => &data[cut + i..],
+        None => &[],
+    }
 }
 
 /// "45 s" under a minute, otherwise whole minutes.
@@ -118,6 +155,15 @@ pub fn human_bytes(b: u64) -> String {
     }
 }
 
+/// Shorten `s` to at most `max` characters, ending in "…" if cut.
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
+    }
+}
+
 fn trim_float(v: f64) -> String {
     let s = format!("{v:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -134,3 +180,38 @@ fn timestamp() -> String {
     )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_newest_whole_lines() {
+        let log = b"one\ntwo\nthree\n";
+        assert_eq!(newest_lines(log, 100), log);
+        assert_eq!(newest_lines(log, log.len()), log);
+        assert_eq!(newest_lines(log, 10), b"two\nthree\n"); // cut at a line start
+        assert_eq!(newest_lines(log, 9), b"three\n"); // cut inside "two"
+        assert_eq!(newest_lines(log, 3), b"");
+        assert_eq!(newest_lines(log, 0), b"");
+    }
+
+    #[test]
+    fn trims_the_log_file() {
+        let dir = std::env::temp_dir().join(format!("ssd-writemon-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alerts.log");
+        std::fs::write(&path, "old\nč new\n").unwrap();
+        trim_log(&path, 9).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(text, "č new\n");
+        assert_eq!(files, 1, "temporary file left behind");
+    }
+
+    #[test]
+    fn truncates_by_characters() {
+        assert_eq!(truncate("žluťoučký", 9), "žluťoučký");
+        assert_eq!(truncate("žluťoučký", 5), "žluť…");
+    }
+}

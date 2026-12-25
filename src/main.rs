@@ -29,7 +29,7 @@ mod shortcut;
 mod system;
 mod tray;
 
-use alerts::human_bytes;
+use alerts::{human_bytes, truncate};
 use anyhow::{bail, Context, Result};
 use config::Config;
 use engine::Engine;
@@ -49,11 +49,7 @@ Usage: ssd-writemon [--watch | --test | --print-config | --notify-test | --unins
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let tray_mode = !args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--watch" | "--test" | "--print-config" | "--notify-test" | "--uninstall" | "--help" | "-h"
-            | elevation::DELETE_TASK | elevation::REMOVE_ALL_TASKS | elevation::CLOSE_RUNNING
-            | elevation::CREATE_TASK_FOR));
+    let tray_mode = is_tray_mode(&args);
 
     // Bad arguments come from a terminal, so report them there.
     if let Err(e) = parse_args(&args) {
@@ -84,6 +80,16 @@ fn main() {
     }
 }
 
+/// The tray app runs unless an argument asks for something else.
+fn is_tray_mode(args: &[String]) -> bool {
+    !args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--watch" | "--duration" | "--test" | "--print-config" | "--notify-test"
+            | "--uninstall" | "--help" | "-h"
+            | elevation::DELETE_TASK | elevation::REMOVE_ALL_TASKS | elevation::CLOSE_RUNNING
+            | elevation::CREATE_TASK_FOR))
+}
+
 /// Validate arguments and apply `--config`.
 fn parse_args(args: &[String]) -> Result<()> {
     let mut it = args.iter();
@@ -93,7 +99,8 @@ fn parse_args(args: &[String]) -> Result<()> {
                 Some(p) => Config::set_path_override(p.into()),
                 None => bail!("--config needs a path"),
             },
-            // Hidden, for tests: end --watch after this many seconds.
+            // Hidden, for tests: end --watch after this many seconds
+            // (implies --watch).
             "--duration" => {
                 if it.next().and_then(|s| s.parse::<u64>().ok()).is_none() {
                     bail!("--duration needs a number of seconds");
@@ -246,11 +253,13 @@ fn run(args: &[String], tray_mode: bool) -> Result<()> {
 #[cfg(debug_assertions)]
 const NO_ELEVATE: &str = "--no-elevate";
 
+#[cfg(debug_assertions)]
+fn skip_elevation(args: &[String]) -> bool {
+    args.iter().any(|a| a == NO_ELEVATE)
+}
+
+#[cfg(not(debug_assertions))]
 fn skip_elevation(_args: &[String]) -> bool {
-    #[cfg(debug_assertions)]
-    if _args.iter().any(|a| a == NO_ELEVATE) {
-        return true;
-    }
     false
 }
 
@@ -296,7 +305,7 @@ fn test_mode() -> Result<()> {
                 (s.pid, s.name.clone(), cum, delta)
             })
             .collect();
-        rows.sort_by(|a, b| b.3.cmp(&a.3));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.3));
         let nonzero = rows.iter().filter(|r| r.2 > 0).count();
         println!("\n=== iter {iter}: {} procs, {nonzero} with cumulative>0 ===", rows.len());
         for (pid, name, cum, delta) in rows.iter().take(12) {
@@ -418,10 +427,20 @@ fn watch_mode() -> Result<()> {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tray(args: &[&str]) -> bool {
+        is_tray_mode(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn chooses_the_mode() {
+        assert!(tray(&[]));
+        assert!(tray(&["--config", "x.toml"]));
+        assert!(tray(&[elevation::FROM_TASK]));
+        assert!(!tray(&["--watch"]));
+        assert!(!tray(&["--duration", "30"]));
     }
 }
