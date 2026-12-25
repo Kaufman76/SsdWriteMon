@@ -2,12 +2,13 @@
 //! virtual (owner-data) list of every app that wrote inside the window.
 
 use super::util::{self, rate_text, scale, send};
-use super::{graph, Inner, Snapshot};
+use super::{details, graph, Inner, Snapshot};
 use crate::alerts::{human_bytes, window_text};
 use crate::config::Config;
+use crate::engine::WriterStat;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, HFONT};
@@ -28,6 +29,7 @@ pub const GRAPH_POINTS: usize = 150;
 #[derive(Clone, Copy, PartialEq)]
 enum Col {
     Name,
+    Starter,
     Procs,
     Written,
     Average,
@@ -36,18 +38,22 @@ enum Col {
     Status,
 }
 
-const COLUMNS: [(Col, &str, i32, bool); 7] = [
-    (Col::Name, "Application", 230, false),
-    (Col::Procs, "Processes", 75, true),
-    (Col::Written, "Written in window", 130, true),
-    (Col::Average, "Average rate", 105, true),
-    (Col::Now, "Current rate", 105, true),
-    (Col::Percent, "% of limit", 80, true),
-    (Col::Status, "Status", 110, false),
+const COLUMNS: [(Col, &str, i32, bool); 8] = [
+    (Col::Name, "Application", 185, false),
+    (Col::Starter, "Started by", 140, false),
+    (Col::Procs, "Processes", 70, true),
+    (Col::Written, "Written in window", 115, true),
+    (Col::Average, "Average rate", 95, true),
+    (Col::Now, "Current rate", 95, true),
+    (Col::Percent, "% of limit", 75, true),
+    (Col::Status, "Status", 70, false),
 ];
+/// Index of the Written column, by which the list is sorted at first.
+const WRITTEN: usize = 3;
 
 struct Row {
     name: String,
+    starter: String,
     procs: usize,
     written: u64,
     avg: f64,
@@ -55,12 +61,15 @@ struct Row {
     percent: f64,
     over: bool,
     ignored: bool,
+    writers: Vec<WriterStat>,
+    more_writers: bool,
 }
 
 impl Row {
     fn cell(&self, col: Col) -> String {
         match col {
             Col::Name => self.name.clone(),
+            Col::Starter => self.starter.clone(),
             Col::Procs => {
                 if self.procs == 0 {
                     "exited".into()
@@ -87,6 +96,7 @@ impl Row {
     fn cmp(&self, other: &Row, col: Col) -> Ordering {
         let by = match col {
             Col::Name => self.name.to_lowercase().cmp(&other.name.to_lowercase()),
+            Col::Starter => self.starter.to_lowercase().cmp(&other.starter.to_lowercase()),
             Col::Procs => self.procs.cmp(&other.procs),
             Col::Written | Col::Percent => self.written.cmp(&other.written),
             Col::Average => self.avg.total_cmp(&other.avg),
@@ -116,21 +126,17 @@ pub struct State {
     updating: Cell<bool>,
     pub points: RefCell<VecDeque<f64>>,
     pub summary: RefCell<Summary>,
-    /// Executable paths found so far, by lower-case app name (kept, so
-    /// Properties still works after the app has exited).
-    paths: RefCell<HashMap<String, String>>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             rows: RefCell::default(),
-            sort: Cell::new((2, true)), // Written, largest first
+            sort: Cell::new((WRITTEN, true)), // largest first
             selected: RefCell::default(),
             updating: Cell::new(false),
             points: RefCell::new(VecDeque::with_capacity(GRAPH_POINTS)),
             summary: RefCell::default(),
-            paths: RefCell::default(),
         }
     }
 }
@@ -167,7 +173,7 @@ impl Controls {
             util::add_column(list, i, title, scale(*width, dpi), *right);
         }
         let c = Self { summary, graph, list };
-        c.set_sort_arrow(2, true);
+        c.set_sort_arrow(WRITTEN, true);
         c
     }
 
@@ -233,6 +239,7 @@ pub fn update(inner: &Inner, snap: &Snapshot) {
         .iter()
         .map(|a| Row {
             name: a.name.clone(),
+            starter: starter_text(&a.starters()),
             procs: a.pid_count,
             written: a.volume_bytes,
             avg: a.bytes_per_sec,
@@ -240,6 +247,8 @@ pub fn update(inner: &Inner, snap: &Snapshot) {
             percent: a.volume_bytes as f64 * 100.0 / limit,
             over: a.exceeded,
             ignored: a.whitelisted,
+            writers: a.writers.clone(),
+            more_writers: a.more_writers,
         })
         .collect();
     sort_rows(&mut rows, inner.activity.sort.get());
@@ -263,6 +272,15 @@ pub fn update(inner: &Inner, snap: &Snapshot) {
     };
     if inner.visible() && inner.tab.get() == 0 {
         refresh(inner);
+    }
+}
+
+/// "explorer.exe", or "explorer.exe +2" with two other starters.
+fn starter_text(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first, rest @ ..] => format!("{first} +{}", rest.len()),
     }
 }
 
@@ -382,7 +400,8 @@ pub fn notify(inner: &Inner, lp: LPARAM) -> Option<LRESULT> {
                 let col = nm.iSubItem.max(0) as usize;
                 let (old_col, old_desc) = st.sort.get();
                 // Names sort A→Z first, numbers largest first.
-                let desc = if col == old_col { !old_desc } else { col != 0 };
+                let text = matches!(COLUMNS.get(col), Some((Col::Name | Col::Starter, ..)));
+                let desc = if col == old_col { !old_desc } else { !text };
                 st.sort.set((col, desc));
                 sort_rows(&mut st.rows.borrow_mut(), (col, desc));
                 inner.c.get().act.set_sort_arrow(col, desc);
@@ -403,6 +422,10 @@ pub fn notify(inner: &Inner, lp: LPARAM) -> Option<LRESULT> {
                         *st.selected.borrow_mut() = None;
                     }
                 }
+                Some(LRESULT(0))
+            }
+            NM_DBLCLK => {
+                show_details(inner);
                 Some(LRESULT(0))
             }
             NM_CUSTOMDRAW => {
@@ -433,15 +456,16 @@ pub fn notify(inner: &Inner, lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
-/// Right-click on the list: ignore / stop ignoring the selected app, or
-/// open its executable's Properties (greyed out when there is no file,
-/// as for System or Registry).
+/// Right-click on the list: ignore / stop ignoring the selected app, show
+/// what is known about its processes, or open its executable's Properties
+/// (greyed out when there is no file, as for System, or not any more).
 pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
     let Some(name) = inner.activity.selected.borrow().clone() else { return };
     let ignored = Config::load().map(|c| c.is_whitelisted(&name)).unwrap_or(false);
     let path = exe_path(&inner.activity, &name);
     const CMD: usize = 1;
     const PROPERTIES: usize = 2;
+    const DETAILS: usize = 3;
     // SAFETY: a temporary popup menu owned and destroyed here.
     let chosen = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -452,6 +476,7 @@ pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD, &HSTRING::from(label));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, DETAILS, &HSTRING::from("Details"));
         let flags = if path.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
         let _ = AppendMenuW(menu, flags, PROPERTIES, &HSTRING::from("Properties"));
         if x == -1 && y == -1 {
@@ -464,6 +489,10 @@ pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
         let _ = DestroyMenu(menu);
         r.0 as usize
     };
+    if chosen == DETAILS {
+        show_details(inner);
+        return;
+    }
     if chosen == PROPERTIES {
         if let Some(path) = path {
             show_properties(inner.hwnd.get(), &path);
@@ -504,25 +533,29 @@ pub fn context_menu(inner: &Inner, mut x: i32, mut y: i32) {
     }
 }
 
-/// Full path of the executable behind an app name: from a running process
-/// of that name, else from an earlier lookup. None for processes without a
-/// file (System, Registry, Memory Compression, ...).
+/// Path of an app's executable, if one of its writing processes' files still
+/// exists. None for processes without a file (System, Registry, ...).
 fn exe_path(st: &State, name: &str) -> Option<String> {
-    let key = name.to_lowercase();
-    let found = crate::monitor::list_processes().ok().and_then(|procs| {
-        procs
-            .into_iter()
-            .filter(|(_, n)| n.eq_ignore_ascii_case(name))
-            .find_map(|(pid, _)| crate::monitor::process_path(pid))
-    });
-    let mut paths = st.paths.borrow_mut();
-    match found {
-        Some(p) => {
-            paths.insert(key, p.clone());
-            Some(p)
-        }
-        None => paths.get(&key).cloned(),
-    }
+    let paths: Vec<String> = {
+        let rows = st.rows.borrow();
+        let row = rows.iter().find(|r| r.name == name)?;
+        row.writers.iter().filter_map(|w| w.proc.id.path.clone()).collect()
+    };
+    let mut tried = HashSet::new();
+    paths.into_iter().filter(|p| tried.insert(p.clone())).find(|p| std::path::Path::new(p).is_file())
+}
+
+/// Open the Details window for the selected app.
+fn show_details(inner: &Inner) {
+    let st = &inner.activity;
+    let Some(name) = st.selected.borrow().clone() else { return };
+    let window = st.summary.borrow().window;
+    let found = {
+        let rows = st.rows.borrow();
+        rows.iter().find(|r| r.name == name).map(|r| (r.written, r.writers.clone(), r.more_writers))
+    };
+    let Some((written, writers, more_writers)) = found else { return };
+    details::show(inner, &details::Subject { name: &name, written, window, writers: &writers, more_writers });
 }
 
 /// Explorer's Properties dialog for a file (modeless; it runs on its own).

@@ -105,7 +105,7 @@ fn counters(stop: &str, out: &str) {
     let mut sample_cpu = 0.0;
     loop {
         let c = own_cpu_ms();
-        let procs = monitor::sample_processes().unwrap_or_default();
+        let procs = monitor::sample_processes(&monitor::list_processes().unwrap_or_default());
         sample_cpu += own_cpu_ms() - c;
         samples += 1;
         for p in procs {

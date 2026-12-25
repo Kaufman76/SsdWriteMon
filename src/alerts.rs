@@ -173,7 +173,27 @@ fn trim_float(v: f64) -> String {
 fn timestamp() -> String {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: GetLocalTime only writes the returned struct.
-    let t = unsafe { GetLocalTime() };
+    time_text(unsafe { GetLocalTime() })
+}
+
+/// The same for a FILETIME; None if it is 0 or no valid time.
+pub fn local_time(filetime: u64) -> Option<String> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    if filetime == 0 {
+        return None;
+    }
+    let ft = FILETIME { dwLowDateTime: filetime as u32, dwHighDateTime: (filetime >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: valid in and out pointers.
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(time_text(local))
+}
+
+fn time_text(t: windows::Win32::Foundation::SYSTEMTIME) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
